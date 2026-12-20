@@ -24243,7 +24243,20 @@ class cuda_backend final : public backend {
                                         w_rep[r] = (double) std::chrono::duration_cast<std::chrono::microseconds>(
                                                        std::chrono::steady_clock::now() - tw0).count();
                                     }
-                                    const double w_med = median3(w_rep[0], w_rep[1], w_rep[2]);
+                                    double w_med = median3(w_rep[0], w_rep[1], w_rep[2]);
+#if defined(MAYA_USE_HIP)
+                                    if (probe_dp4a) {
+                                        // One slow probe window (seen right after load) would turn staging off for the
+                                        // whole session: take the fastest of more repeats.
+                                        for (int r = 0; r < 4; ++r) {
+                                            const auto tw0 = std::chrono::steady_clock::now();
+                                            run_wmma_probe();
+                                            w_med = std::min(w_med, std::min({w_rep[0], w_rep[1], w_rep[2],
+                                                (double) std::chrono::duration_cast<std::chrono::microseconds>(
+                                                    std::chrono::steady_clock::now() - tw0).count()}));
+                                        }
+                                    }
+#endif
                                     g.cost.gpu_wmma_us_per_exp = std::min(600.0, std::max(30.0, w_med / (double) bc));
                                     // Measure shared-expert dense GEMM once to calibrate Mixer+Shared+VRAM headstart per token
                                     const int T_hd = std::min<int>(batch_max_, 256);
@@ -24260,7 +24273,18 @@ class cuda_backend final : public backend {
                                         h_rep[r] = (double) std::chrono::duration_cast<std::chrono::microseconds>(
                                                        std::chrono::steady_clock::now() - th0).count();
                                     }
-                                    const double h_med = median3(h_rep[0], h_rep[1], h_rep[2]);
+                                    double h_med = median3(h_rep[0], h_rep[1], h_rep[2]);
+#if defined(MAYA_USE_HIP)
+                                    if (probe_dp4a) {
+                                        for (int r = 0; r < 4; ++r) {
+                                            const auto th0 = std::chrono::steady_clock::now();
+                                            run_head_probe();
+                                            h_med = std::min(h_med, std::min({h_rep[0], h_rep[1], h_rep[2],
+                                                (double) std::chrono::duration_cast<std::chrono::microseconds>(
+                                                    std::chrono::steady_clock::now() - th0).count()}));
+                                        }
+                                    }
+#endif
                                     const double vram_frac = (n_exp_ > 0) ? ((double) pl->n_vram_slots / (double) n_exp_) : 0.0;
                                     g.cost.head_us_per_tok = (h_med / (double) T_hd) * (2.5 + 1.5 * vram_frac);
                                     d.ws.x16_is_bf16  = false;
