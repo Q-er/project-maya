@@ -29,6 +29,9 @@ struct gpu_options {
     int32_t  n_rp_max     = 4;              // restore points the VRAM plan leaves room for
     uint64_t vram_reserve = 2560ull << 20;  // bytes left free (the desktop's share of the card)
     int64_t  max_slots    = 0;              // expert slots at most (0: what fits)
+    int32_t     spec_window  = 0;              // max verify window (0: default 4; >0 sizes verify/stage buffers tightly)
+    std::string ablate_path;                   // optional refusal-direction controlvector GGUF (--ablate)
+    float       ablate_scale = 0.0f;           // projection strength (0: use file's maya.ablate.scale, else 1.0)
 };
 
 // the GPU backend (nc_gpu.cpp; built when maya-qwen4moe's CUDA/HIP library is: NC_WITH_GPU)

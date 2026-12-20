@@ -407,7 +407,12 @@ public:
             close();
             throw error(path + " is empty");
         }
-        void * a = mmap(nullptr, (size_t) size_, PROT_READ, MAP_SHARED, fd_, 0);
+        // Use MAP_PRIVATE with PROT_READ | PROT_WRITE (falling back to PROT_READ | MAP_SHARED) so ROCm KFD
+        // hipHostRegister() accepts read-only file-backed mappings for zero-copy GPU DMA without modifying the file.
+        void * a = mmap(nullptr, (size_t) size_, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd_, 0);
+        if (a == MAP_FAILED) {
+            a = mmap(nullptr, (size_t) size_, PROT_READ, MAP_SHARED, fd_, 0);
+        }
         if (a == MAP_FAILED) {
             const std::string e = std::strerror(errno);
             close();

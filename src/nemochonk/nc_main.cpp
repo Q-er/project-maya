@@ -32,13 +32,20 @@ static const char * k_usage =
     "  --cpu                       the CPU reference instead of the GPU (--serve); --threads N its threads\n"
     "  --parallel N                accepted, 1 only (one conversation at a time)\n"
     "  --mtp F                     the MTP head's GGUF (tools/nemochonk_mtp_gguf.py; GPU): drafts for the decode\n"
+    "  --ablate F                  refusal-direction GGUF projected out of every layer's residual writes\n"
+    "  --ablate-scale S            projection strength (default: file's maya.ablate.scale, else 1.0)\n"
     "  --spec N                    inputs a drafting round checks (the pending token and N - 1 drafts; default 4)\n"
-    "  --spec-min-p P              a draft's confidence floor (default 0)\n";
+    "  --spec-min-p P              a draft's confidence floor (default 0)\n"
+    "  --spec-lookup               enable prompt-lookup drafting alongside MTP (--serve)\n"
+    "  --spec-lookup-min N         shortest suffix matched by prompt-lookup (default 3)\n";
 
 int main(int argc, char ** argv) {
-    std::string path, ids_s, mtp_path;
+    std::string path, ids_s, mtp_path, ablate_path;
+    double ablate_scale = 0.0;
     int spec = 4;
     float spec_min_p = 0.0f;
+    bool spec_lookup = false;
+    int spec_lookup_min = 3;
     int threads = 0;
     bool gpu = false, serve = false, cpu = false;
     int64_t ctx = 0, slots = 0, gen = 0;
@@ -56,8 +63,12 @@ int main(int argc, char ** argv) {
         else if (a == "--slots") slots = std::atoll(next().c_str());
         else if (a == "--gen") gen = std::atoll(next().c_str());
         else if (a == "--mtp") mtp_path = next();
+        else if (a == "--ablate") ablate_path = next();
+        else if (a == "--ablate-scale") ablate_scale = std::atof(next().c_str());
         else if (a == "--spec") spec = std::max(1, std::min(8, std::atoi(next().c_str())));
         else if (a == "--spec-min-p") spec_min_p = (float) std::atof(next().c_str());
+        else if (a == "--spec-lookup") spec_lookup = true;
+        else if (a == "--spec-lookup-min") spec_lookup_min = std::max(2, std::atoi(next().c_str()));
         else if (a == "--reserve-gb") reserve_gb = std::atof(next().c_str());
         else if (a == "--parallel") {
             if (std::atoi(next().c_str()) > 1) {
@@ -114,6 +125,9 @@ int main(int argc, char ** argv) {
                 if (reserve_gb >= 0.0) {
                     go.vram_reserve = (uint64_t) (reserve_gb * 1073741824.0);
                 }
+                go.spec_window = (m->has_mtp() || spec_lookup) ? spec : 1;
+                go.ablate_path = ablate_path;
+                go.ablate_scale = (float) ablate_scale;
                 be = nc::make_gpu_backend(*m, go);
                 kv = "q8";
 #endif
@@ -139,12 +153,14 @@ int main(int argc, char ** argv) {
             so.arch = "mistral5";
             so.kv = kv;
             so.spec = "off";
-            if (be->info().mtp && spec > 1) {
-                so.spec = "mtp";
-                so.mtp = true;
-                so.draft.mtp = true;
+            if (spec > 1 && (be->info().mtp || spec_lookup)) {
+                so.mtp = be->info().mtp;
+                so.draft.mtp = be->info().mtp;
+                so.draft.lookup = spec_lookup;
+                so.draft.lookup_min = spec_lookup_min;
                 so.draft.window = spec;
                 so.draft.min_p = spec_min_p;
+                so.spec = q4::draft_choice_name(so.draft.mtp, so.draft.lookup);
             }
             so.path = gpu ? "vram+map" : "map";
             so.n_ctx = std::min<int64_t>(ctx, be->info().n_ctx);
@@ -155,6 +171,15 @@ int main(int argc, char ** argv) {
                     so.turn_id = (int32_t) i;  // the user turn: restore points at the prompt's turns
                     break;
                 }
+            }
+            // kept conversations in host RAM (KV swap): NC_KEEP_CAP conversations (0: off), NC_KEEP_MIB together
+            {
+                const char * kc = std::getenv("NC_KEEP_CAP");
+                const char * km = std::getenv("NC_KEEP_MIB");
+                const char * kn = std::getenv("NC_KEEP_MIN");
+                so.keep_max   = kc ? std::atoi(kc) : 4;
+                so.keep_bytes = (uint64_t) (km ? std::atoll(km) : 6144) << 20;
+                so.keep_min   = kn ? std::atoll(kn) : 1024;
             }
             const char * wd = std::getenv("MAYA_Q4_WATCHDOG_S");
             so.watchdog_s = wd ? std::atof(wd) : 1800.0;
@@ -193,6 +218,14 @@ int main(int argc, char ** argv) {
             nc::gpu_options go;
             go.n_ctx = std::max<int64_t>(ctx, (int64_t) ids.size());
             go.max_slots = slots;
+            if (reserve_gb >= 0.0) {
+                go.vram_reserve = (uint64_t) (reserve_gb * 1073741824.0);
+            }
+            if (gen > 0) {
+                go.spec_window = m->has_mtp() ? spec : 1;
+                go.ablate_path = ablate_path;
+                go.ablate_scale = (float) ablate_scale;
+            }
             be = nc::make_gpu_backend(*m, go);
 #else
             std::fprintf(stderr, "maya-nemochonk: built without a GPU backend\n");
@@ -302,9 +335,11 @@ int main(int argc, char ** argv) {
                     ta = now();
                     std::vector<int32_t> win{pending};
                     win.insert(win.end(), dr.begin(), dr.end());
+                    const bool use_vw = vw && win.size() >= 2;
+                    av.verify_window = use_vw;
                     const int64_t len0 = be->seq_len(s);
                     q4::restore_point rp;
-                    if (!vw) {
+                    if (!use_vw && !dr.empty()) {
                         rp = be->rp_take(s);
                     }
                     t_rp += now() - ta;
@@ -324,9 +359,9 @@ int main(int argc, char ** argv) {
                     drafted += (int64_t) dr.size();
                     kept += (int64_t) k;
                     pending = amr[k];
-                    if (vw) {
+                    if (use_vw) {
                         be->window_keep(s, len0 + (int64_t) k + 1);
-                    } else if (k < dr.size()) {
+                    } else if (!dr.empty() && k < dr.size()) {
                         // drafts k.. were wrong: back to the point, the pending token and the k kept drafts again
                         be->seq_restore(s, rp.id);
                         in.n = (int64_t) (k + 1);
@@ -335,7 +370,7 @@ int main(int argc, char ** argv) {
                         be->append(s, in, ao);
                         ao.logits = q4::logits_mode::last;
                     }
-                    if (!vw) {
+                    if (!use_vw && !dr.empty()) {
                         be->rp_free(rp.id);
                     }
                     t_rep += now() - ta;

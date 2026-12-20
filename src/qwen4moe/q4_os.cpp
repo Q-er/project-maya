@@ -1255,7 +1255,12 @@ mapped_file::mapped_file(const std::string & path, access_hint hint) : p_(new im
         ::close(fd);
         throw os_error("cannot map " + path + ": it is larger than this build's address space");
     }
-    void *    a = ::mmap(nullptr, (size_t) p_->size, PROT_READ, MAP_SHARED, fd, 0);
+    // Use MAP_PRIVATE with PROT_READ | PROT_WRITE (falling back to PROT_READ | MAP_SHARED) so ROCm KFD
+    // hipHostRegister() accepts read-only file-backed mappings for zero-copy GPU DMA without modifying the file.
+    void * a = ::mmap(nullptr, (size_t) p_->size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    if (a == MAP_FAILED) {
+        a = ::mmap(nullptr, (size_t) p_->size, PROT_READ, MAP_SHARED, fd, 0);
+    }
     const int e = errno;
     ::close(fd);  // the mapping keeps the file
     if (a == MAP_FAILED) {
