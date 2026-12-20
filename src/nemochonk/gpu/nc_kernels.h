@@ -67,6 +67,14 @@ void add(void * st, float * y, const float * a, int64_t n);
 // a prompt step's attention in one pass on the matrix units (16 heads of 256); false: not for these sizes
 bool attn_flash(void * st, const float * q, int T, int H, int D, const int8_t * K, const float * ks, const int8_t * V,
                 const float * vs, int n0, float scale, const uint8_t * keep, int ldk, float * out);
+// attn_flash's sparse step from topk_mask's lists (idx [T][ldi] in key order, cnt[t] of them) instead of its mask: the
+// same products; attn_flash_list_ok: whether it runs here (the same sizes as attn_flash's, its RDNA2 kernels)
+// (a debug check, NC_SLOT_CHECK) *bad grows when the n bytes at a and b differ
+void dbg_cmp(void * st, const void * a, const void * b, uint64_t n, uint32_t * bad);
+bool attn_flash_list_ok(int H, int D);
+void attn_flash_list(void * st, const float * q, int T, const int8_t * K, const float * ks, const int8_t * V,
+                     const float * vs, int n0, float scale, const int32_t * idx, const int32_t * cnt, int ldi,
+                     float * out);
 void attn_qk(void * st, const float * q, int T, int G, int Dm, const int8_t * K, const float * ks, int n0, float * sc,
              int ldsc, const int32_t * dpos = nullptr, int n_cap = 0);
 // then, in place, softmax(sc * scale) over the causal keys kept by keep [T][ldk] (nullptr: every key)
@@ -85,8 +93,16 @@ void idx_score(void * st, const float * q, const float * w, int T, int IH, int I
 void quant_rows(void * st, const float * x, int T, int n, int8_t * q, float * s, int n0 = 0,
                 const int32_t * dpos = nullptr);
 // the indexer's top-K keys of each input as a 0/1 mask [T][ldk] (every key when there are at most K)
+// (keep may be nullptr; idx [T][ldi]: the kept keys' list in key order too, cnt[t] of them)
 void topk_mask(void * st, const float * sc, int T, int ldsc, int n0, int K, uint8_t * keep, int ldk,
-               const int32_t * dpos = nullptr);
+               const int32_t * dpos = nullptr, int32_t * idx = nullptr, int32_t * cnt = nullptr, int ldi = 0);
+// the attention over topk_mask's lists of kept keys: the scores in list order (sc[t][g][jj], ldsc >= ldi), softmax
+// over cnt[t] of them in place, then out[t][h][:] = sum_jj p[t][h][jj] * V[idx[t][jj]][:]
+void attn_qk_idx(void * st, const float * q, int T, int G, int Dm, const int8_t * K, const float * ks,
+                 const int32_t * idx, const int32_t * cnt, int ldi, float * sc, int ldsc);
+void attn_softmax_cnt(void * st, float * sc, int T, int H, int ldsc, const int32_t * cnt, float scale);
+void attn_pv_idx(void * st, const float * p, int T, int H, int ldsc, const int32_t * idx, const int32_t * cnt, int ldi,
+                 const int8_t * V, const float * vs, int D, float * out, float * part, int64_t part_floats);
 
 // the routed experts: g[i] = x[rows[i]] (n values a row)
 void gather_rows(void * st, const float * x, const int32_t * rows, int n_rows, int n, float * g);
@@ -125,6 +141,8 @@ constexpr int k_x8_max = 16384;
 // for this type or size
 bool gemvn(void * st, uint32_t type, const uint8_t * w, uint64_t rb, int n_in, int n_out, const float * x, int ldx,
            int T, float * y, int ldy, void * scratch, bool x_ready = false, float relu_c = 0.0f, bool add_y = false);
+// F32 router logits y[t][r] = W[r] . x[t] for T <= 8 inputs (the expert prefetch's prediction)
+void router_f32(void * st, const float * w, int n_in, int n_out, const float * x, int T, float * y, int ldy);
 // a decode step's missed experts (up rows in [hlo, hhi)) copied into the VRAM stage, slot j for pair j (< max_stage):
 // lt is the layer's table (2 NE entries) with the copies' addresses (the expert kernels then read lt)
 void stage_misses(void * st, const uint8_t * const * tab, const uint8_t ** lt, const int32_t * sel, int P, int NE,
@@ -181,6 +199,7 @@ void *  event_new_sync();               // an event for ordering only (no timest
 void *  stream_new();                   // another stream (the prompt's expert copies)
 void    stream_wait(void * st, void * ev);
 void    stream_sync(void * st);
+int     stream_state(void * st);  // 1: idle, 0: work pending, < 0: an error
 // out[t] = [a[t] ; b[t]] (rows of E and E floats)
 void    concat_rows(void * st, const float * a, const float * b, int T, int E, float * out);
 bool    event_done(void * ev);          // the event's last record has completed
@@ -196,6 +215,20 @@ const uint8_t * host_device_ptr(const void * p);
 void host_unregister(const void * p);
 // a copy from registered host memory to the device, queued on the stream
 void copy_h2d(void * st, void * dst, const void * src, uint64_t n);
+
+// the host stager's handshake: coherent mapped host memory, stream value waits and writes, a layer's routing
+// published to the host (rows, then the flag), and a layer's table with the host's patch of staged experts
+void * host_alloc_coherent(uint64_t n);
+void   stream_wait_value(void * st, uint32_t * dptr, uint32_t v);   // until *dptr >= v
+void * stream_new_high();
+void   stream_write_value(void * st, uint32_t * dptr, uint32_t v);
+void   publish_sel(void * st, const int32_t * sel, int P, int32_t * hsel_dev, uint32_t * hflag_dev, const uint32_t * tag);
+// until *flag >= *tag (mod 2^32), at most timeout_ms: *ok = whether it got there (++*n_late when not)
+void   wait_flag(void * st, const uint32_t * flag_dev, const uint32_t * tag, uint32_t * ok, uint32_t * n_late,
+                 double timeout_ms);
+// lt = tab, then patch_dev's entries when *ok
+void   apply_patch(void * st, const uint8_t * const * tab, const uint8_t ** lt, int NE, const uint32_t * patch_dev,
+                   const uint32_t * ok);
 
 // runtime refusal-direction ablation: y[t] -= scale * dot(y[t], dir) * dir
 void ablate_project(void * st, float * y, const float * dir, int T, int n, float scale);

@@ -24,7 +24,7 @@
 static const char * k_usage =
     "maya-nemochonk - the NemoChonk (Mistral 5 Nano) engine of Project Maya\n"
     "usage: maya-nemochonk --serve --model <file.gguf> [options]   the server's stdio protocol\n"
-    "       maya-nemochonk --model <file.gguf> --ids 1,2,3 [--gpu] [--gen N]   checks and speed runs\n"
+    "       maya-nemochonk --model <file.gguf> --ids 1,2,3|@file [--gpu] [--gen N]   checks and speed runs\n"
     "  --model F, -m F, --gguf F   the GGUF\n"
     "  --max-context N, --ctx N    the context (default 32768 with --serve, 8192 otherwise)\n"
     "  --reserve-gb G              VRAM left free on the card (default 2.5)\n"
@@ -54,7 +54,18 @@ int main(int argc, char ** argv) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
         if (a == "--model" || a == "-m" || a == "--gguf") path = next();
-        else if (a == "--ids") ids_s = next();
+        else if (a == "--ids") {
+            ids_s = next();
+            if (!ids_s.empty() && ids_s[0] == '@') {  // --ids @file: the ids from a file (longer than an argument may be)
+                FILE * f = std::fopen(ids_s.c_str() + 1, "rb");
+                ids_s.clear();
+                if (f) {
+                    char buf[65536];
+                    for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) ids_s.append(buf, n);
+                    std::fclose(f);
+                }
+            }
+        }
         else if (a == "--threads") threads = std::atoi(next().c_str());
         else if (a == "--gpu") gpu = true;
         else if (a == "--cpu") cpu = true;
@@ -164,7 +175,10 @@ int main(int argc, char ** argv) {
             }
             so.path = gpu ? "vram+map" : "map";
             so.n_ctx = std::min<int64_t>(ctx, be->info().n_ctx);
-            so.prefill_chunk = 4096;
+            // the prompt's steps as large as the GPU backend's step buffers (NC_CHUNK): each step streams every expert
+            so.prefill_chunk = std::getenv("NC_CHUNK") ? std::max(1, std::atoi(std::getenv("NC_CHUNK"))) : 4096;
+            // a long prompt's restore points split its steps: one a chunk, not one every 4096 inputs
+            so.snapshot_every = std::max<int64_t>(so.snapshot_every, so.prefill_chunk);
             so.end_ids = ends;
             for (size_t i = 0; i < vf.tokens.size(); ++i) {
                 if (vf.tokens[i] == "[INST]") {
@@ -290,6 +304,91 @@ int main(int argc, char ** argv) {
                 const size_t a2 = std::max_element(l2.begin(), l2.end()) - l2.begin();
                 std::printf("keep %d: max |diff| %.4f, top %zu / %zu\n", keep, md, a1, a2);
             }
+            return 0;
+        }
+        if (const char * tf = std::getenv("NC_TF"); tf && gen == 0) {
+            // A teacher-forced quality check: the first ids.size() - NC_TF ids as the prompt, then the last NC_TF ids
+            // in decode windows of NC_TF_W inputs (default 1) with every row's logits. NC_TF_REF=file: written when
+            // absent, else compared against (mean/max KL of the softmax, top-1 agreement, max |logit diff|).
+            const int64_t ntf = std::min<int64_t>(std::atoll(tf), (int64_t) ids.size() - 1);
+            const int64_t W = std::max<int64_t>(1, std::getenv("NC_TF_W") ? std::atoll(std::getenv("NC_TF_W")) : 1);
+            const int64_t nv = hp.n_vocab;
+            const int64_t np = (int64_t) ids.size() - ntf;
+            q4::append_options a0;
+            a0.logits = q4::logits_mode::last;
+            std::vector<float> rows, lg0;
+            a0.logits_out = &lg0;
+            q4::seq_input i0;
+            i0.n = np;
+            i0.tokens = ids.data();
+            be->append(s, i0, a0);
+            rows.insert(rows.end(), lg0.begin(), lg0.end());
+            for (int64_t p = np; p < (int64_t) ids.size() - 1; p += W) {
+                const int64_t w = std::min<int64_t>(W, (int64_t) ids.size() - 1 - p);
+                std::vector<float> lw;
+                q4::append_options aw;
+                aw.logits = q4::logits_mode::all;
+                aw.logits_out = &lw;
+                q4::seq_input iw;
+                iw.n = w;
+                iw.tokens = ids.data() + p;
+                be->append(s, iw, aw);
+                rows.insert(rows.end(), lw.begin(), lw.end());
+            }
+            const int64_t nr = (int64_t) rows.size() / nv;
+            const char * ref = std::getenv("NC_TF_REF");
+            FILE * rf = ref ? std::fopen(ref, "rb") : nullptr;
+            if (!rf) {
+                if (ref) {
+                    FILE * wf = std::fopen(ref, "wb");
+                    std::fwrite(rows.data(), 4, rows.size(), wf);
+                    std::fclose(wf);
+                }
+                std::printf("tf: %lld rows written\n", (long long) nr);
+                return 0;
+            }
+            std::vector<float> rr(rows.size());
+            const size_t got = std::fread(rr.data(), 4, rr.size(), rf);
+            std::fclose(rf);
+            if (got != rr.size()) {
+                std::fprintf(stderr, "tf: the reference has %zu floats, %zu expected\n", got, rr.size());
+                return 1;
+            }
+            double kl_sum = 0, kl_max = 0, md = 0, nll_a = 0, nll_b = 0;
+            int64_t agree = 0, first_diff = -1;
+            for (int64_t r = 0; r < nr; ++r) {
+                const float * a = rr.data() + r * nv;  // the reference
+                const float * b = rows.data() + r * nv;
+                if (first_diff < 0 && std::memcmp(a, b, 4 * (size_t) nv) != 0) {
+                    first_diff = r;
+                }
+                const double ma = *std::max_element(a, a + nv), mb = *std::max_element(b, b + nv);
+                double za = 0, zb = 0;
+                for (int64_t i = 0; i < nv; ++i) {
+                    za += std::exp(a[i] - ma);
+                    zb += std::exp(b[i] - mb);
+                    md = std::max(md, (double) std::fabs(a[i] - b[i]));
+                }
+                const double la = std::log(za) + ma, lb = std::log(zb) + mb;
+                double kl = 0;
+                for (int64_t i = 0; i < nv; ++i) {
+                    const double pa = std::exp(a[i] - la);
+                    if (pa > 0) kl += pa * ((a[i] - la) - (b[i] - lb));
+                }
+                kl_sum += kl;
+                kl_max = std::max(kl_max, kl);
+                agree += (std::max_element(a, a + nv) - a) == (std::max_element(b, b + nv) - b);
+                if (np + r < (int64_t) ids.size()) {
+                    const int32_t nx = ids[(size_t) (np + r)];
+                    nll_a += la - a[nx];
+                    nll_b += lb - b[nx];
+                }
+            }
+            std::printf("tf: %lld rows, KL mean %.3g max %.3g, top-1 %lld/%lld, max |diff| %.4f, ppl ref %.4f new %.4f, "
+                        "first differing row %lld\n",
+                        (long long) nr, kl_sum / nr, kl_max, (long long) agree, (long long) nr, md,
+                        std::exp(nll_a / std::max<int64_t>(1, nr - 1)), std::exp(nll_b / std::max<int64_t>(1, nr - 1)),
+                        (long long) first_diff);
             return 0;
         }
         if (gen > 0) {
