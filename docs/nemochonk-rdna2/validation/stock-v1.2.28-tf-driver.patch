@@ -1,0 +1,56 @@
+--- a/src/nemochonk/nc_main.cpp
++++ b/src/nemochonk/nc_main.cpp
+@@ -836,6 +836,53 @@
+                     if (!dump) { throw nc::error("--dump-logits: write failed"); }
+                 }
+             };
++            if (const char * tf = std::getenv("NC_TF")) {
++                // Validation driver addition (not part of the release): teacher-forced logits rows in the raw float32
++                // layout of the custom engine's NC_TF_REF files. The first n - NC_TF ids are the prompt (one append,
++                // row 0 = its last logits), then the last NC_TF - 1 ids go in windows of NC_TF_W inputs (default 1,
++                // the decode path) with every row's logits. NC_TF_OUT names the output file.
++                const int64_t ntf = std::min<int64_t>(std::atoll(tf), n_prompt - 1);
++                const int64_t W   = std::max<int64_t>(1, std::getenv("NC_TF_W") ? std::atoll(std::getenv("NC_TF_W")) : 1);
++                const int64_t np  = n_prompt - ntf;
++                const char * outp = std::getenv("NC_TF_OUT");
++                FILE * wf = outp ? std::fopen(outp, "wb") : nullptr;
++                if (!wf) { throw nc::error("NC_TF needs a writable NC_TF_OUT"); }
++                auto put = [&](int64_t nrow) {
++                    if ((int64_t) logits.size() != nrow * (int64_t) bi.n_vocab) { throw nc::error("tf: wrong logits size"); }
++                    if (std::fwrite(logits.data(), 4, logits.size(), wf) != logits.size()) { throw nc::error("tf: write failed"); }
++                };
++                nc::seq_input in;
++                in.n      = np;
++                in.tokens = prompt_ids.data();
++                nc::append_options ao;
++                ao.logits     = nc::logits_mode::last;
++                ao.logits_out = &logits;
++                ao.chunk      = a.prefill_chunk;
++                ao.ablate     = ids_ablate;
++                be->append(seq, in, ao);
++                put(1);
++                const auto tp = std::chrono::steady_clock::now();
++                for (int64_t p = np; p < n_prompt - 1; p += W) {
++                    const int64_t w = std::min<int64_t>(W, n_prompt - 1 - p);
++                    nc::seq_input iw;
++                    iw.n      = w;
++                    iw.tokens = prompt_ids.data() + p;
++                    nc::append_options aw;
++                    aw.logits     = w == 1 ? nc::logits_mode::last : nc::logits_mode::all;
++                    aw.logits_out = &logits;
++                    aw.chunk      = a.prefill_chunk;
++                    aw.ablate     = ids_ablate;
++                    be->append(seq, iw, aw);
++                    put(w);
++                }
++                std::fclose(wf);
++                be->seq_free(seq);
++                const auto te = std::chrono::steady_clock::now();
++                std::printf("tf: %lld rows written; prompt %lld tokens in %.1f s, %lld forced in %.1f s\n", (long long) ntf,
++                            (long long) np, std::chrono::duration<double>(tp - t0).count(), (long long) (ntf - 1),
++                            std::chrono::duration<double>(te - tp).count());
++                return 0;
++            }
+             if (!a.mmi1_path.empty()) {
+                 if (!vision_proj) { throw nc::error("--mmi1 needs a usable --mmproj"); }
+                 auto pics = nc::vision_read_mmi1(a.mmi1_path);

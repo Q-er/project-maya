@@ -1,0 +1,34 @@
+{
+  "exe": "<repo>/build-hip/maya-nemochonk",
+  "args": [
+    "--model",
+    "<models>/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf",
+    "--mtp",
+    "<models>/NemoChonk-Nano-95B-A7B-Preview-MTP-MXFP4.gguf",
+    "--spec",
+    "3",
+    "--spec-min-p",
+    "0.55",
+    "--spec-lookup",
+    "--spec-lookup-min",
+    "3",
+    "--max-context",
+    "131072",
+    "--reserve-gb",
+    "0.25"
+  ],
+  "cwd": "<repo>",
+  "tokenizer": "<models>/tokenizer",
+  "model_name": "mistral-5-nano-nemochonk-95b-mxfp4",
+  "log": "<logs>/maya-nemochonk.log",
+  "host": "127.0.0.1",
+  "port": 8080,
+  "gpu": 0,
+  "backend": "hip",
+  "reasoning_effort": "high",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "min_p": 0.005
+  }
+}
