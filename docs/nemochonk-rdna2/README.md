@@ -47,8 +47,9 @@ Long prompts (CLI, one 10240-token chunk after another):
 | 64K prompt | 36.7 s | 35.2 s |
 | one 10K chunk at ~90K context | 6.8 s | 6.0 s |
 
-Stock Maya v1.2.28 on the same card computes the experts held in RAM on the CPU: about 230 tok/s for a 2.5K prompt,
-about 38 tok/s decode, 240 s for a 48K prompt (this branch: about 25 s).
+Stock Maya v1.2.33 on the same card (same API benchmark, it computes the experts held in RAM on the CPU) reads
+prompts at 266-346 tok/s, 5-6 times slower, and decodes at 41-49 tok/s without MTP, on par with this branch. See
+[TUNING.md](TUNING.md#comparison-with-stock-maya-v1233-2026-12-20).
 
 Decode is bound by PCIe, not by the GPU: without expert misses (`NC_FAKEHIT=1`, a measurement switch, wrong output)
 the card decodes at about 87 tok/s. About 18-22% of the experts a step needs are not in VRAM, and copying them costs

@@ -77,28 +77,63 @@ Before trusting a "quality changed" result, check run-to-run determinism with `N
 | Restricting the miss-copy kernel to a few compute units | no change; its block count was already the best |
 | `NC_STAGE_CH` sweep | 6 is already the best |
 | `--spec-lookup` (prompt lookup drafts) | only drafts when MTP has none; 0-3 times per 600 tokens even on copy-heavy edits |
-| FP16 attention, CPU-computed experts beside the GPU | not done: FP16 changes the output; CPU and DMA share the same RAM bandwidth |
+| FP16 attention | not done: it changes the output |
+
+An earlier note here also rejected computing experts on the CPU beside the GPU, reasoning that CPU math and DMA
+copies share the same RAM bandwidth. The stock v1.2.33 measurement below shows that this was too pessimistic: stock
+computes its RAM experts on the CPU and decodes as fast as this branch streams them over PCIe.
+
+## Comparison with stock Maya v1.2.33 (2026-12-20)
+
+Same API benchmark against each engine's server, same card, GGUF and context (131072), both with `--reserve-gb 0.25`
+(stock's setup default for a discrete AMD card is 2.0), greedy, one run each (decode noise about +-2-3 tok/s).
+Stock ran its defaults otherwise: `--kv auto`, `--drafting auto`, 2858 experts in VRAM and 11478 in RAM computed on
+the CPU (10 threads, AVX-VNNI).
+
+| tok/s | stock v1.2.33 | this branch (MTP, as served) | this branch without MTP |
+| --- | --- | --- | --- |
+| Prompt, 2.1K tokens | 266 | 1269 | 1295 |
+| Prompt, 9K tokens | 334 | 2077 | 2087 |
+| Prompt, 28K tokens | 346 (81 s) | 2005 (14 s) | 1972 |
+| Decode, three short prompts | 41-48 (mean 44.8) | 43-47 (mean 45.5) | 43-45 (mean 43.6) |
+| Decode after the 28K prompt | 49.3 | 47.2 | 40.6 |
+
+- **Prompt reading:** this branch is 5-6 times faster.
+- **Decode:** on par, and stock got there without MTP. Stock cannot read the MTP GGUF made by merbanan's
+  `tools/nemochonk_mtp_gguf.py` (architecture `nemochonk-mtp`), and the main GGUF has no built-in MTP layer, so stock
+  drafted only by prompt lookup, which rarely triggered. Only 28-47% of stock's expert lookups hit VRAM; the CPU
+  computes the rest from RAM in about the time this branch needs to copy its misses over PCIe.
+- **MTP** adds only 4-16% decode on this branch.
+
+The benchmark, configs and raw results are not in the repository; the script sends a code prompt cut from
+`llama.cpp`'s `src/llama-model.cpp` and three short generation prompts to `/v1/chat/completions`.
 
 ## Open levers
 
 1. **Decode: hide the miss copies.** A DMA-based copy of predicted misses one layer ahead (about two thirds of misses
    are predictable) would overlap copies with compute; estimated +25-30% decode. It needs a stager that cannot stall
    the compute stream.
-2. **Long-context prompts: `k_idx_score_tiled`** (about 1 s per 10K step at 90K context, ~35% of FP32 peak).
+2. **Decode: compute part of the misses on the CPU.** Stock shows that CPU-computed RAM experts keep up with PCIe
+   copies on this machine. Splitting a step's misses between CPU compute and PCIe copies, both running beside the GPU's
+   work, could beat either path alone.
+3. **Long-context prompts: `k_idx_score_tiled`** (about 1 s per 10K step at 90K context, ~35% of FP32 peak).
    Stock's multi-CTA indexer top-k and vectorized Q8 scorer (stock commit `9bc6a1b7`) are worth a look.
-3. **Dense Q8_0 prompt GEMMs** (about a third of prompt time); no matrix units on RDNA2, so only better tiling helps.
-4. **Repeated long prompts.** Conversations are kept in host RAM (`NC_KEEP_CAP`, `NC_KEEP_MIB`), but a prompt that
+4. **Dense Q8_0 prompt GEMMs** (about a third of prompt time); no matrix units on RDNA2, so only better tiling helps.
+5. **Repeated long prompts.** Conversations are kept in host RAM (`NC_KEEP_CAP`, `NC_KEEP_MIB`), but a prompt that
    matches no kept conversation is read again from the start. Stock's session parking (`MAYA_NC_SLOT_KEEP`,
    `id_slot`, v1.2.31-v1.2.32) is the model for a fix.
 
 ## Porting to stock's engine
 
 Stock's engine computes RAM experts on the CPU and differs in its data structures, so nothing here applies as a
-patch. Roughly in order of how self-contained it is:
+patch. The comparison above sets the order:
 
-- **Kernels that take plain buffers:** `k_attn_flash_rdna2_list` / `_sparse`, `k_idx_score_dec`, the MXFP4 int8
-  decode bodies (`k_up_mxfp4_i8`, `k_down_mxfp4_i8`), the Q8_0 GEMV / GEMM shapes. They need stock's tensor layouts
-  and the same teacher-forced check (`validation/`).
-- **Attention over the top-k lists** at decode and prompt time: depends on how stock stores the indexer's choices.
-- **Engine structure:** the VRAM expert cache fed over PCIe, the prompt arena, `NC_CHUNK`-sized steps, `NC_FILL`.
-  Stock has its own placement (VRAM / RAM on CPU / SSD tiers); this is the largest piece and the one decode depends on.
+1. **Prompt reading** (5-6x): large prompt steps that stream every expert once to the GPU (`NC_CHUNK`, the prompt
+   arena), the grouped MXFP4 prompt GEMMs (`k_gemm_mxfp4_*`), the Q8_0 GEMM shapes and the prompt attention over the
+   top-k lists (`k_attn_flash_rdna2_list` / `_sparse`). Each needs stock's tensor layouts and the teacher-forced
+   check (`validation/`).
+2. **MTP for stock:** use a GGUF with a built-in MTP layer (stock's Maya-L download) or teach stock's loader the
+   `nemochonk-mtp` file; with it stock's decode may pass this branch's.
+3. **Not worth porting:** this branch's decode structure (the VRAM expert cache fed over PCIe, `NC_FILL`); stock's
+   CPU experts match it. Decode kernels (`k_idx_score_dec`, the MXFP4 int8 bodies, attention over the top-k lists)
+   only if a profile of stock's decode shows the GPU side as the bottleneck.
