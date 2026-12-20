@@ -1197,6 +1197,7 @@ class gpu_backend final : public q4::backend {
         } else if (!pend_.empty()) {
             if (!kg::event_done(pend_ev_)) {
                 if (n_upd > 0) {  // (the pads' table entries)
+                    upd_final(n_upd);
                     ops_->copy(L_, b_.upd_idx, h_.upd_idx, 4ull * n_upd);
                     ops_->copy(L_, b_.upd_val, h_.upd_val, 8ull * n_upd);
                     kg::table_set(st_, b_.etab, b_.upd_idx, b_.upd_val, n_upd);
@@ -1303,6 +1304,7 @@ class gpu_backend final : public q4::backend {
             // the evicted experts' entries go back to the host's rows first (on the compute stream); the copy stream
             // overwrites their slots only after that
             if (n_upd > 0) {
+                upd_final(n_upd);
                 ops_->copy(L_, b_.upd_idx, h_.upd_idx, 4ull * n_upd);
                 ops_->copy(L_, b_.upd_val, h_.upd_val, 8ull * n_upd);
                 kg::table_set(st_, b_.etab, b_.upd_idx, b_.upd_val, n_upd);
@@ -1322,6 +1324,7 @@ class gpu_backend final : public q4::backend {
             kg::event_record(cs_, pend_ev_);
         }
         if (n_upd > 0) {
+            upd_final(n_upd);
             ops_->copy(L_, b_.upd_idx, h_.upd_idx, 4ull * n_upd);
             ops_->copy(L_, b_.upd_val, h_.upd_val, 8ull * n_upd);
             kg::table_set(st_, b_.etab, b_.upd_idx, b_.upd_val, n_upd);
@@ -1941,8 +1944,17 @@ class gpu_backend final : public q4::backend {
                      (long long) T, (long long) checked, (long long) nbad, (long long) logic, (long long) tbad,
                      (long long) hbad);
     }
+    // The table updates' values as the host's table holds them now: one batch may name an entry twice (an expert
+    // copied in, then evicted again in the same manage() call) and k_table_set writes its entries in parallel, so
+    // each one must carry the entry's final value (the host's table is always written in program order).
+    void upd_final(int n_upd) {
+        for (int i = 0; i < n_upd; ++i) {
+            h_.upd_val[i] = htab_[(size_t) h_.upd_idx[i]];
+        }
+    }
     void flush_upd(int n_upd) {
         if (n_upd > 0) {
+            upd_final(n_upd);
             ops_->copy(L_, b_.upd_idx, h_.upd_idx, 4ull * n_upd);
             ops_->copy(L_, b_.upd_val, h_.upd_val, 8ull * n_upd);
             kg::table_set(st_, b_.etab, b_.upd_idx, b_.upd_val, n_upd);
