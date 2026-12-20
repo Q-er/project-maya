@@ -574,6 +574,138 @@ __global__ void gemm_q8_0_packed_dp4a_kernel(const int4 * __restrict__ Wq, const
     }
 }
 
+#if defined(MAYA_USE_HIP)
+// Prompt reading on HIP GPUs without WMMA (RDNA 2), MAYA_NC_Q8_TILED=1: a packed Q8_0 matrix (Wq int8 [n_out][n_in],
+// Wd half [n_out][n_in / 32]) times activations quantized per 32 values (quant_x_q8_kernel's layout) in 128-row x
+// 64-token tiles, so a weight tile is read once per 64 tokens instead of once per 8. The int8 products and per-block
+// scales are those of gemm_q8_0_packed_dp4a_kernel. 256 threads, each keeps 8 rows x 4 tokens; the K loop goes one
+// 32-value block at a time through ping-pong LDS buffers (13.8 KiB) with XOR swizzles against bank conflicts.
+template <bool RELU2>
+__global__ __launch_bounds__(256) void gemm_q8_0_packed_tiled_kernel(
+        const int4 * __restrict__ Wq, const __half * __restrict__ Wd, const int8_t * __restrict__ xq,
+        const float * __restrict__ xd, int T, float * __restrict__ y, int y_stride, int n_out, int n_in) {
+    __shared__ int32_t smW[2][8][128];
+    __shared__ float   smWd[2][128];
+    __shared__ int32_t smX[2][8][64];
+    __shared__ float   smXd[2][64];
+
+    const int tid = (int) threadIdx.x;
+    const int wv = tid >> 5, lane = tid & 31;
+    const int tr = (wv & 3) * 4 + (lane & 3);    // 8 consecutive rows from tr * 8
+    const int tc = (wv >> 2) * 8 + (lane >> 2);  // 4 consecutive tokens from tc * 4
+    const int lr = tid >> 1, lhalf = tid & 1;    // loader: 128 rows x 2 halves of 16 bytes
+    const int lc = tid >> 2, lk = tid & 3;       // loader: 64 tokens x 4 chunks of 8 bytes
+    const int lr_sw = lr ^ (lhalf << 2);
+    const int lc_sw = lc ^ (lk << 2);
+    const int r_blk = (int) blockIdx.x * 128;
+    const int c_blk = (int) blockIdx.y * 64;
+    const int nb = n_in >> 5;
+
+    float acc[8][4];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) { acc[i][j] = 0.0f; }
+    }
+    const int gr = r_blk + lr, gc = c_blk + lc;
+    const int4 *   w_row  = gr < n_out ? Wq + (size_t) gr * (size_t) (nb * 2) + lhalf : nullptr;
+    const __half * wd_row = gr < n_out ? Wd + (size_t) gr * (size_t) nb : nullptr;
+    const int8_t * x_row  = gc < T ? xq + (size_t) gc * (size_t) n_in + 8 * lk : nullptr;
+    const float *  xd_row = gc < T ? xd + (size_t) gc * (size_t) nb : nullptr;
+
+    int4  wq_n = make_int4(0, 0, 0, 0);
+    float wd_n = 0.0f;
+    int2  xv_n = make_int2(0, 0);
+    float xd_n = 0.0f;
+    auto fetch = [&](int blk) {
+        if (w_row) {
+            wq_n = w_row[(size_t) blk * 2u];
+            if (lhalf == 0) { wd_n = __half2float(wd_row[blk]); }
+        }
+        if (x_row) {
+            xv_n = *reinterpret_cast<const int2 *>(x_row + (size_t) blk * 32u);
+            if (lk == 0) { xd_n = xd_row[blk]; }
+        }
+    };
+    auto store = [&](int buf) {
+        smW[buf][4 * lhalf + 0][lr_sw] = wq_n.x;
+        smW[buf][4 * lhalf + 1][lr_sw] = wq_n.y;
+        smW[buf][4 * lhalf + 2][lr_sw] = wq_n.z;
+        smW[buf][4 * lhalf + 3][lr_sw] = wq_n.w;
+        if (lhalf == 0) { smWd[buf][lr] = wd_n; }
+        smX[buf][2 * lk + 0][lc_sw] = xv_n.x;
+        smX[buf][2 * lk + 1][lc_sw] = xv_n.y;
+        if (lk == 0) { smXd[buf][lc] = xd_n; }
+    };
+    fetch(0);
+    store(0);
+    __syncthreads();
+
+    int cur = 0;
+    for (int blk = 0; blk < nb; ++blk) {
+        if (blk + 1 < nb) { fetch(blk + 1); }
+        int sacc[8][4];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) { sacc[i][j] = 0; }
+        }
+        #pragma unroll 2
+        for (int k = 0; k < 8; ++k) {
+            const int wsw = (k >> 2) << 2;
+            const int xsw = (k >> 1) << 2;
+            const int4 wa = *reinterpret_cast<const int4 *>(&smW[cur][k][(tr * 8) ^ wsw]);
+            const int4 wb = *reinterpret_cast<const int4 *>(&smW[cur][k][(tr * 8 + 4) ^ wsw]);
+            const int4 xv = *reinterpret_cast<const int4 *>(&smX[cur][k][(tc * 4) ^ xsw]);
+            const int wr[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                sacc[i][0] = __dp4a(wr[i], xv.x, sacc[i][0]);
+                sacc[i][1] = __dp4a(wr[i], xv.y, sacc[i][1]);
+                sacc[i][2] = __dp4a(wr[i], xv.z, sacc[i][2]);
+                sacc[i][3] = __dp4a(wr[i], xv.w, sacc[i][3]);
+            }
+        }
+        const float4 wda = *reinterpret_cast<const float4 *>(&smWd[cur][tr * 8]);
+        const float4 wdb = *reinterpret_cast<const float4 *>(&smWd[cur][tr * 8 + 4]);
+        const float4 xda = *reinterpret_cast<const float4 *>(&smXd[cur][tc * 4]);
+        const float wdv[8] = {wda.x, wda.y, wda.z, wda.w, wdb.x, wdb.y, wdb.z, wdb.w};
+        const float xdv[4] = {xda.x, xda.y, xda.z, xda.w};
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) { acc[i][j] += (wdv[i] * xdv[j]) * (float) sacc[i][j]; }
+        }
+        if (blk + 1 < nb) {
+            const int nxt = cur ^ 1;
+            store(nxt);
+            __syncthreads();
+            cur = nxt;
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int t = c_blk + tc * 4 + j;
+        if (t >= T) { continue; }
+        float * dst = y + (size_t) t * (size_t) y_stride;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = r_blk + tr * 8 + i;
+            if (r < n_out) {
+                float v = acc[i][j];
+                if (RELU2) {
+                    const float tv = 16.0f * tanhf(v / 16.0f);
+                    const float rv = fmaxf(tv, 0.0f);
+                    v = rv * rv;
+                }
+                dst[r] = v;
+            }
+        }
+    }
+}
+#endif
+
 struct Q8ProjDesc {
     const int4 *   Wq;
     const __half * Wd;
@@ -28217,6 +28349,26 @@ class cuda_backend final : public backend {
                 NCCK(cudaGetLastError());
                 return;
             }
+        }
+#endif
+#if defined(MAYA_USE_HIP)
+        // HIP without WMMA, prompt reading: the 8-token loop below re-reads a packed Q8_0 matrix for every 8 tokens
+        // (256 passes at T = 2048). MAYA_NC_Q8_TILED=1 quantizes the activations once, as the loop does per 8 tokens,
+        // and runs the 128 x 64 tiled kernel on the same int8 products. Decode and MTP verify (T <= 8) are unchanged.
+        static const bool q8_tiled = (env_flag("MAYA_NC_Q8_TILED") == 1);
+        if (q8_tiled && !ws.has_wmma && T > 8 && w.type == T_Q8_0 && w.q8_q != nullptr && (n_in % 32) == 0) {
+            quant_x_q8_kernel<<<dim3((unsigned) grid_for(n_in >> 5, 8), (unsigned) T, 1u), 256, 0, st>>>(
+                x, x_stride, ws.xq, ws.xd, n_in);
+            ws.q8_x_src = nullptr;
+            const dim3 grid((unsigned) ((n_out + 127) / 128), (unsigned) ((T + 63) / 64), 1u);
+            const int8_t * xq8 = reinterpret_cast<const int8_t *>(ws.xq);
+            if (relu2) {
+                gemm_q8_0_packed_tiled_kernel<true><<<grid, 256, 0, st>>>(w.q8_q, w.q8_d, xq8, ws.xd, T, y, y_stride, n_out, n_in);
+            } else {
+                gemm_q8_0_packed_tiled_kernel<false><<<grid, 256, 0, st>>>(w.q8_q, w.q8_d, xq8, ws.xd, T, y, y_stride, n_out, n_in);
+            }
+            NCCK(cudaGetLastError());
+            return;
         }
 #endif
         for (int t0 = 0; t0 < T; t0 += 8) {
