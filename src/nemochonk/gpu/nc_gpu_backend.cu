@@ -18488,6 +18488,16 @@ static int env_flag(const char * name) {
     return -1;
 }
 
+#if defined(MAYA_USE_HIP)
+// MAYA_NC_DP4A_STAGE=1 (opt-in, AMD GPUs without WMMA such as RDNA 2): the prompt's adaptive staging of the heaviest
+// RAM experts (PCIe DMA to the GPU while the CPU lane computes the rest) also runs without WMMA, computing the staged
+// MXFP4 experts with the grouped dp4a kernels that already compute the VRAM experts there.
+static bool nc_dp4a_stage_on() {
+    static const bool on = (env_flag("MAYA_NC_DP4A_STAGE") == 1);
+    return on;
+}
+#endif
+
 #if defined(MAYA_USE_HIP) && defined(__linux__)
 static void hip_linux_prefilter_visible_devices(const cuda_backend_options & opt) {
     if (!opt.devices.empty()) { return; }
@@ -22421,7 +22431,14 @@ class cuda_backend final : public backend {
             const uint64_t ar_vram_b = (tp_ && di_idx == 0)
                 ? ((uint64_t) (tp_n_ + 1) * (uint64_t) kArSlots * ar_f4_est * ar_es_est)
                 : 0ull;
+#if defined(MAYA_USE_HIP)
+            // MAYA_NC_DP4A_STAGE without WMMA: the staged experts read the latent from a per-token Q8 buffer.
+            const uint64_t nowmma_extra_b = (nc_dp4a_stage_on() && !d.has_wmma && any_ram_)
+                ? (uint64_t) bm * (std::max<size_t>(1u, (size_t) L_ / 4u) + std::max<size_t>(1u, (size_t) L_ / 32u)) * sizeof(float)
+                : 0ull;
+#else
             const uint64_t nowmma_extra_b = 0ull;
+#endif
 #endif
             return (uint64_t) (ded_fl + attn_fl + log_fl) * sizeof(float) + ar_vram_b + nowmma_extra_b + (16ull << 20);
         };
@@ -22756,7 +22773,7 @@ class cuda_backend final : public backend {
 #endif
             const int q8_batch_cap  = slim_q8 ? std::min(batch_max_, 32) : batch_max_;
 #if defined(MAYA_USE_HIP)
-            const int lat_q8_cap    = (d.sdma_slots > 0) ? batch_max_ : 1;
+            const int lat_q8_cap    = (d.sdma_slots > 0 || (nc_dp4a_stage_on() && !d.has_wmma && any_ram_)) ? batch_max_ : 1;
 #elif !defined(MAYA_USE_SYCL)
             const int lat_q8_cap    = (!d.has_wmma && any_ram_) ? batch_max_ : 1;
 #else
@@ -24071,11 +24088,17 @@ class cuda_backend final : public backend {
                             // Measure staged GPU WMMA compute cost per expert once at load time (frozen for session)
                             {
                                 const bool g_any_iq = (pl->ffn_up_exps.type != T_MXFP4 || pl->ffn_down_exps.type != T_MXFP4);
+#if defined(MAYA_USE_HIP)
+                                // MAYA_NC_DP4A_STAGE without WMMA: measure the dp4a kernels on the stage bank instead.
+                                const bool probe_dp4a = nc_dp4a_stage_on() && !d.ws.has_wmma && !g_any_iq &&
+                                                        d.ws.lat_xq != nullptr && d.ws.lat_xd != nullptr;
+#endif
                                 const bool probe_wmma_ok =
 #if defined(MAYA_USE_HIP)
-                                    d.ws.has_wmma && moe_wmma_enabled_ && (L_ % 256) == 0 && (Fx_ % 256) == 0 &&
-                                    (pl->ffn_up_exps.type == T_MXFP4 || iq_gpu_wmma_supported(pl->ffn_up_exps.type)) &&
-                                    (pl->ffn_down_exps.type == T_MXFP4 || iq_gpu_wmma_supported(pl->ffn_down_exps.type));
+                                    probe_dp4a ||
+                                    (d.ws.has_wmma && moe_wmma_enabled_ && (L_ % 256) == 0 && (Fx_ % 256) == 0 &&
+                                     (pl->ffn_up_exps.type == T_MXFP4 || iq_gpu_wmma_supported(pl->ffn_up_exps.type)) &&
+                                     (pl->ffn_down_exps.type == T_MXFP4 || iq_gpu_wmma_supported(pl->ffn_down_exps.type)));
 #else
                                     d.ws.has_wmma && (!g_any_iq || ((L_ % 256) == 0 && (Fx_ % 256) == 0));
 #endif
@@ -24099,12 +24122,33 @@ class cuda_backend final : public backend {
                                                          cudaMemcpyHostToDevice, d.stream));
 #if defined(MAYA_USE_HIP)
                                     static const bool no_moe_up_k64_p = (env_flag("MAYA_NC_NO_MOE_UP_K64") == 1);
-                                    const bool hip_up_k64_p = (!no_moe_up_k64_p && (L_ % 64) == 0 && (Fx_ % 32) == 0 && d.ws.x16 != nullptr);
+                                    const bool hip_up_k64_p = (!probe_dp4a && !no_moe_up_k64_p && (L_ % 64) == 0 && (Fx_ % 32) == 0 && d.ws.x16 != nullptr);
                                     if (hip_up_k64_p) {
                                         prep_x_bf16_kernel<<<T_wp, 256, 0, d.stream>>>(d.ws.latent, (int) L_, reinterpret_cast<uint16_t *>(d.ws.x16), (int) L_);
                                     }
+                                    if (probe_dp4a) {
+                                        quant_x_q8_kernel<<<dim3((unsigned) grid_for((int) (L_ >> 5), 8), (unsigned) T_wp, 1u), 256, 0, d.stream>>>(
+                                            d.ws.latent, (int) L_, d.ws.lat_xq, d.ws.lat_xd, (int) L_);
+                                        NCCK(cudaGetLastError());
+                                    }
                                     short * exp_up_bf16_p = reinterpret_cast<short *>(d.ws.exp_up);
                                     auto run_wmma_probe = [&]() {
+                                        if (probe_dp4a) {
+                                            // Same launches as the staged dp4a path in the prompt's MoE (stage_enqueue_batch).
+                                            moe_up_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) Fx_, 16), (unsigned) bc, 1u), 256, 0, d.stream>>>(
+                                                d.stage_up_d[0], nullptr, pl->up_stride, (int) L_, (int) Fx_, (int) k_,
+                                                d.stage_meta_d[0], d.stage_meta_d[0] + kOffPos, d.ws.moe_sorted_pairs,
+                                                d.stage_meta_d[0] + kNuniqPos, d.ws.lat_xq, d.ws.lat_xd, d.ws.exp_up);
+                                            quant_x_q8_indexed_kernel<<<dim3((unsigned) grid_for((int) (Fx_ >> 5), 8), (unsigned) n_p, 1u), 256, 0, d.stream>>>(
+                                                d.ws.exp_up, (int) Fx_, d.ws.moe_sorted_pairs, n_p, d.ws.xq, d.ws.xd, (int) Fx_);
+                                            moe_down_slot_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) L_, 16), (unsigned) bc, 1u), 256, 0, d.stream>>>(
+                                                d.stage_dn_d[0], nullptr, pl->dn_stride, (int) Fx_, (int) L_,
+                                                d.stage_meta_d[0], d.stage_meta_d[0] + kOffPos, d.ws.moe_sorted_pairs,
+                                                d.stage_meta_d[0] + kNuniqPos, d.ws.router_wts, d.ws.xq, d.ws.xd, d.ws.buf_a);
+                                            NCCK(cudaGetLastError());
+                                            NCCK(cudaStreamSynchronize(d.stream));
+                                            return;
+                                        }
                                         if (pl->ffn_up_exps.type == T_MXFP4) {
                                             if (hip_up_k64_p) {
                                                 moe_up_mxfp4_grouped_wmma_64x32_k64_kernel<<<dim3((unsigned) grid_for((int) Fx_, 64), (unsigned) bc, 1u), 256, 0, d.stream>>>(
@@ -30931,11 +30975,17 @@ class cuda_backend final : public backend {
             moe_stage_off_.clear();
 #if !defined(MAYA_USE_SYCL)
             const bool layer_any_iq = (l.ffn_up_exps.type != T_MXFP4 || l.ffn_down_exps.type != T_MXFP4);
+#if defined(MAYA_USE_HIP)
+            // MAYA_NC_DP4A_STAGE without WMMA: MXFP4 experts only (the kernels the VRAM experts use there).
+            const bool stage_dp4a = nc_dp4a_stage_on() && !w.has_wmma && !layer_any_iq &&
+                                    w.lat_xq != nullptr && w.lat_xd != nullptr;
+#endif
             const bool can_stage_wmma =
 #if defined(MAYA_USE_HIP)
-                w.has_wmma && moe_wmma_enabled_ && (L_ % 256) == 0 && (Fx_ % 256) == 0 &&
-                (l.ffn_up_exps.type == T_MXFP4 || iq_gpu_wmma_supported(l.ffn_up_exps.type)) &&
-                (l.ffn_down_exps.type == T_MXFP4 || iq_gpu_wmma_supported(l.ffn_down_exps.type));
+                stage_dp4a ||
+                (w.has_wmma && moe_wmma_enabled_ && (L_ % 256) == 0 && (Fx_ % 256) == 0 &&
+                 (l.ffn_up_exps.type == T_MXFP4 || iq_gpu_wmma_supported(l.ffn_up_exps.type)) &&
+                 (l.ffn_down_exps.type == T_MXFP4 || iq_gpu_wmma_supported(l.ffn_down_exps.type)));
 #else
                 (!layer_any_iq || ((L_ % 256) == 0 && (Fx_ % 256) == 0));
 #endif
@@ -31055,6 +31105,12 @@ class cuda_backend final : public backend {
                 prep_x_bf16_kernel<<<T, 256, 0, st>>>(w.latent, (int) L_, reinterpret_cast<uint16_t *>(w.x16), (int) L_);
                 w.x16_is_bf16  = false;
                 w.x16_bf16_src = nullptr;
+                NCCK(cudaGetLastError());
+            }
+            if (!w.has_wmma && n_stage_u > 0) {
+                // MAYA_NC_DP4A_STAGE: the staged experts' latent, quantized once (w.xq is reused by the VRAM experts).
+                quant_x_q8_kernel<<<dim3((unsigned) grid_for((int) (L_ >> 5), 8), (unsigned) T, 1u), 256, 0, st>>>(
+                    w.latent, (int) L_, w.lat_xq, w.lat_xd, (int) L_);
                 NCCK(cudaGetLastError());
             }
 #endif
@@ -31255,6 +31311,25 @@ class cuda_backend final : public backend {
 
                 NCCK(cudaStreamWaitEvent(st, d.ev_stage_h2d[bank], 0));
 #if defined(MAYA_USE_HIP)
+                if (!w.has_wmma) {
+                    // MAYA_NC_DP4A_STAGE (no WMMA): the CUDA non-WMMA staging path with the HIP dp4a launch shapes
+                    // (16 rows per block); MXFP4 only, see can_stage_wmma.
+                    const int n_batch_p = moe_stage_off_[(size_t) (b + bc)] - base_p;
+                    moe_up_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) Fx_, 16), (unsigned) bc, 1u), 256, 0, st>>>(
+                        d.stage_up_d[bank], nullptr, l.up_stride, (int) L_, (int) Fx_, (int) k_,
+                        d.stage_meta_d[bank], d.stage_meta_d[bank] + kOffPos, w.moe_sorted_pairs + g_tot + base_p,
+                        d.stage_meta_d[bank] + kNuniqPos, w.lat_xq, w.lat_xd, w.exp_up);
+                    NCCK(cudaGetLastError());
+                    if (n_batch_p > 0) {
+                        quant_x_q8_indexed_kernel<<<dim3((unsigned) grid_for((int) (Fx_ >> 5), 8), (unsigned) n_batch_p, 1u), 256, 0, st>>>(
+                            w.exp_up, (int) Fx_, w.moe_sorted_pairs + g_tot + base_p, n_batch_p, w.xq, w.xd, (int) Fx_);
+                        NCCK(cudaGetLastError());
+                    }
+                    moe_down_slot_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) L_, 16), (unsigned) bc, 1u), 256, 0, st>>>(
+                        d.stage_dn_d[bank], nullptr, l.dn_stride, (int) Fx_, (int) L_,
+                        d.stage_meta_d[bank], d.stage_meta_d[bank] + kOffPos, w.moe_sorted_pairs + g_tot + base_p,
+                        d.stage_meta_d[bank] + kNuniqPos, w.router_wts, w.xq, w.xd, w.buf_a);
+                } else {
                 short * exp_up_bf16 = reinterpret_cast<short *>(w.exp_up);
                 if (l.ffn_up_exps.type == T_MXFP4) {
                     if (hip_cm_up_k64) {
@@ -31292,6 +31367,7 @@ class cuda_backend final : public backend {
                         l.ffn_down_exps.type, d.stage_dn_d[bank], nullptr, l.dn_stride, (int) Fx_, (int) L_, bc,
                         d.stage_meta_d[bank], d.stage_meta_d[bank] + kOffPos, w.moe_sorted_pairs + g_tot + base_p,
                         d.stage_meta_d[bank] + kNuniqPos, w.router_wts, exp_up_bf16, w.buf_a, st);
+                }
                 }
 #else
                 if (!w.has_wmma) {
