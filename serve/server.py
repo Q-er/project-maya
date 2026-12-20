@@ -4793,6 +4793,8 @@ class Service:
                 prefill = "\n\n<｜DSML｜ calls>\n" + (f'<｜DSML｜ invoke name="{force}">\n' if force else "")
             elif getattr(self.template, "minimax", False):
                 prefill = MINIMAX_NS + "<tool_call>\n" + (MINIMAX_NS + f'<invoke name="{force}">' if force else "")
+            elif getattr(self.template, "mistral", False):
+                prefill = "[TOOL_CALLS]" + (f"{force}[ARGS]" if force else "")
             elif getattr(self.template, "inkling", False):
                 # Inkling 2: a call is a model message of its own, <|message_model|>NAME<|content_invoke_tool_json|>
                 # {"name": .., "args": ..}: the prompt opens it; the parser reads it through InklingRewriter
@@ -5016,7 +5018,8 @@ class Service:
         """A chat request's template messages, tools and kwargs as prepare() gets them (the run config's thinking
         level included), for measuring its prompt without running it."""
         messages, tools, kw = openai_to_messages(req, deepseek=getattr(self.template, "deepseek", False), glm_dsa=getattr(self.template, "glm_dsa", False), inkling=getattr(self.template, "inkling", False),
-                                                 qwen4=getattr(self.template, "qwen4", False))
+                                                 qwen4=getattr(self.template, "qwen4", False),
+                                                 mistral=getattr(self.template, "mistral", False))
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
         if req.get("strata_mcp") is True and self.mcp is not None:
             own = {t.get("name") for t in tools or []}
@@ -5719,6 +5722,7 @@ class Service:
                                 strict_tools=responses, single_tool=single_tool,
                                 unions=getattr(self.template, "glm_dsa", False), inkling_note=note,
                                 qwen4=getattr(self.template, "qwen4", False),
+                                mistral=getattr(self.template, "mistral", False),
                                 reject_tool_protocol=reject_tool_protocol)
         prefill = (sampling or {}).get("_prefill") or ""   # the call's opening, already in the prompt (prepare)
         # Inkling 2, thinking off (the prompt opened the answer's text): a note of its reasoning there, followed by a
@@ -7378,7 +7382,8 @@ def make_handler(svc: Service):
             oreq["_usage"] = self._usage_who()                  # (Token usage: the client's name, never its key)
             svc.check_request(oreq)
             messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
-                                                     qwen4=getattr(svc.template, "qwen4", False))
+                                                     qwen4=getattr(svc.template, "qwen4", False),
+                                                     mistral=getattr(svc.template, "mistral", False))
             max_new = int(oreq.get("max_tokens") or 0)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq))
             if kw.get("_prefill"):
@@ -8288,7 +8293,8 @@ def make_handler(svc: Service):
             sampling = dict(sampling)
             # Shared thinking defaults must be resolved by the same normalizer as request values.
             messages, tools, kw = openai_to_messages(sampling, glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
-                                                     qwen4=getattr(svc.template, "qwen4", False))
+                                                     qwen4=getattr(svc.template, "qwen4", False),
+                                                     mistral=getattr(svc.template, "mistral", False))
             max_new = int(sampling.get("max_completion_tokens") or sampling.get("max_tokens") or 0)
             events = None
             svc.embeddings.path = None
@@ -8325,7 +8331,8 @@ def make_handler(svc: Service):
             req["_usage"] = "web" if req["_api"] == "web" else self._usage_who()      # (Token usage: web vs a client)
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
-                                                     qwen4=getattr(svc.template, "qwen4", False))
+                                                     qwen4=getattr(svc.template, "qwen4", False),
+                                                     mistral=getattr(svc.template, "mistral", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or []}
@@ -8437,7 +8444,8 @@ def make_handler(svc: Service):
             req["_usage"] = self._usage_who()
             svc.check_request(req)                             # a bad sampling field: a 400, now
             messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
-                                                        qwen4=getattr(svc.template, "qwen4", False))
+                                                        qwen4=getattr(svc.template, "qwen4", False),
+                                                        mistral=getattr(svc.template, "mistral", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
             if kw.get("_prefill"):                             # a required tool call starts the answer

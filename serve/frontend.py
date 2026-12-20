@@ -227,6 +227,17 @@ class ChatTemplate:
             tools = [t if "function" in t else {"type": "function", "function": t} for t in tools or []] or None
             return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                         **kwargs)
+        if self.mistral:
+            # Mistral 5 (NemoChonk): [MODEL_SETTINGS] takes low / high / max (default high), and the GGUF template
+            # references bos_token / eos_token explicitly. Keep effort words intact instead of mapping via QWEN_EFFORT,
+            # and wrap flat tool schemas into OpenAI's {"type": "function", "function": ...} form expected by the template.
+            off = kwargs.pop("enable_thinking", None) is False
+            level = kwargs.pop("reasoning_effort", None)
+            kwargs.pop("thinking_mode", None)
+            kwargs["reasoning_effort"] = "low" if off else level if level in ("low", "high", "max") else "high"
+            tools = [t if "function" in t else {"type": "function", "function": t} for t in tools or []] or None
+            return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
+                                        bos_token="<s>", eos_token="</s>", **kwargs)
         if self.hy4:
             # Hy4-flash thinks at one level, high, or not at all (no_think): thinking off is no_think, every other level
             # (low, max ... - the template would take them, the model is not made for them) and none named are high.
@@ -792,7 +803,7 @@ def check_messages(req: dict, key: str = "messages", nonempty: bool = False) -> 
 
 
 def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False, inkling: bool = False,
-                       qwen4: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+                       qwen4: bool = False, mistral: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  glm_dsa (GLM-5.3's template,
     ChatTemplate.glm_dsa): the tool call ids and clear_thinking go to the template too.  inkling (ChatTemplate.inkling):
     the tool call ids and a tool message's name do (its template names a tool result by them).  qwen4
@@ -861,8 +872,8 @@ def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False,
         out = {"role": role, "content": _parts_of(m.get("content")) if role in ("user", "tool", "assistant") else _text_of(m.get("content"))}
         if m.get("reasoning_content"):
             out["reasoning_content"] = m["reasoning_content"]
-        if (glm_dsa or inkling) and role == "tool" and m.get("tool_call_id"):   # GLM-5.3 orders parallel results by id
-            out["tool_call_id"] = m["tool_call_id"]                             # (Inkling 2 names a result by it)
+        if (glm_dsa or inkling or mistral) and role == "tool" and m.get("tool_call_id"):   # order parallel results by id
+            out["tool_call_id"] = m["tool_call_id"]
         if inkling and role == "tool" and m.get("name"):   # Inkling 2 writes the tool's name in a result's header
             out["name"] = m["name"]
         if m.get("tool_calls"):
@@ -873,7 +884,7 @@ def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False,
                 if isinstance(args, str):               # the template requires a mapping, not a JSON string
                     args = json.loads(args) if args.strip() else {}
                 calls.append({"function": {"name": fn.get("name"), "arguments": args or {}}})
-                if (glm_dsa or inkling) and c.get("id"):
+                if (glm_dsa or inkling or mistral) and c.get("id"):
                     calls[-1]["id"] = c["id"]
             out["tool_calls"] = calls
         if role == "assistant" and not out["content"] and not out.get("tool_calls") and not out.get("reasoning_content"):
@@ -909,7 +920,7 @@ def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False,
 
 
 def anthropic_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False, inkling: bool = False,
-                          qwen4: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+                          qwen4: bool = False, mistral: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """Anthropic Messages -> (template messages, template tools, template kwargs).  glm_dsa, inkling: as
     openai_to_messages.  qwen4: the tool call ids too (its template orders a run of results by them)."""
     check_messages(req)
@@ -943,12 +954,12 @@ def anthropic_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = Fal
                 call = {"function": {"name": block.get("name"), "arguments": block.get("input") or {}}}
                 if deepseek:
                     call.update(id=block.get("id", ""), type="function")
-                elif (glm_dsa or inkling or qwen4) and block.get("id"):
+                elif (glm_dsa or inkling or qwen4 or mistral) and block.get("id"):
                     call["id"] = block["id"]
                 calls.append(call)
             elif kind == "tool_result":
                 messages.append({"role": "tool", "content": _parts_of(block.get("content"))})
-                if (glm_dsa or inkling or qwen4) and block.get("tool_use_id"):
+                if (glm_dsa or inkling or qwen4 or mistral) and block.get("tool_use_id"):
                     messages[-1]["tool_call_id"] = block["tool_use_id"]
         if text or calls or reasoning:
             out = {"role": m["role"], "content": ("\n\n" if deepseek else "").join(text)}
@@ -1773,6 +1784,221 @@ class InklingRewriter:
                 "".join(ARG_KEY + k + ARG_KEY_END + ARG_VAL + val(v) + ARG_VAL_END for k, v in args.items()) + CALL_END)
 
 
+class MistralRewriter:
+    """Mistral 5 (NemoChonk) native tool calls rewritten into GLM's <tool_call> form for OutputParser.
+    Handles `[TOOL_CALLS]name[ARGS]{...}` (including optional `[CALL_ID]id` before `[ARGS]`, parallel
+    back-to-back `[TOOL_CALLS]` blocks, and legacy `[TOOL_CALLS][{"name":..,"arguments":..}]` arrays)."""
+
+    CALL = "[TOOL_CALLS]"
+    ARGS = "[ARGS]"
+    CALL_ID = "[CALL_ID]"
+
+    def __init__(self, thinking: bool = True):
+        self.open = thinking
+        self._tail = ""
+        self.mode = "text"   # text | name | call_id | args | json_arr
+        self.buf = ""
+        self.name = ""
+        self.body = ""
+        self.depth = 0
+        self.in_str = False
+        self.esc = False
+        self.started = False
+
+    def _close_think(self) -> str:
+        if self.open:
+            self.open = False
+            return "</think>"
+        return ""
+
+    @staticmethod
+    def _emit_call(name: str, args: dict) -> str:
+        val = lambda v: json.dumps(v, ensure_ascii=False).replace("<", "\\u003c")
+        return (CALL_START + name +
+                "".join(ARG_KEY + str(k) + ARG_KEY_END + ARG_VAL + val(v) + ARG_VAL_END for k, v in args.items()) +
+                CALL_END)
+
+    def _reset_call(self):
+        self.mode = "text"
+        self.name = ""
+        self.body = ""
+        self.depth = 0
+        self.in_str = False
+        self.esc = False
+        self.started = False
+
+    def _flush_args(self) -> str:
+        name = self.name.strip()
+        raw = self.body.strip()
+        self._reset_call()
+        try:
+            args = json.loads(raw) if raw else {}
+            if not name or not isinstance(args, dict):
+                raise ValueError(raw)
+        except ValueError:
+            return self._close_think() + f"{self.CALL}{name}{self.ARGS}{raw}"
+        return self._close_think() + self._emit_call(name, args)
+
+    def _flush_json_arr(self) -> str:
+        raw = self.body.strip()
+        self._reset_call()
+        try:
+            arr = json.loads(raw)
+            if not isinstance(arr, list):
+                raise ValueError(raw)
+            out = []
+            for item in arr:
+                if not isinstance(item, dict) or not item.get("name"):
+                    raise ValueError(raw)
+                args = item.get("arguments", {})
+                if isinstance(args, str):
+                    args = json.loads(args) if args.strip() else {}
+                if not isinstance(args, dict):
+                    raise ValueError(raw)
+                out.append(self._emit_call(str(item["name"]), args))
+            return self._close_think() + "".join(out)
+        except ValueError:
+            return self._close_think() + self.CALL + raw
+
+    def _scan_balanced(self, open_ch: str, close_ch: str) -> str | None:
+        i = 0
+        n = len(self.buf)
+        while i < n:
+            ch = self.buf[i]
+            if not self.started:
+                if ch in " \t\r\n":
+                    i += 1
+                    continue
+                if ch != open_ch:
+                    return None
+                self.started = True
+                self.depth = 1
+                self.body += ch
+                i += 1
+                continue
+            self.body += ch
+            i += 1
+            if self.in_str:
+                if self.esc:
+                    self.esc = False
+                elif ch == "\\":
+                    self.esc = True
+                elif ch == '"':
+                    self.in_str = False
+            else:
+                if ch == '"':
+                    self.in_str = True
+                elif ch == open_ch:
+                    self.depth += 1
+                elif ch == close_ch:
+                    self.depth -= 1
+                    if self.depth == 0:
+                        self.buf = self.buf[i:]
+                        return "done"
+        self.buf = ""
+        return "more"
+
+    def feed(self, text: str) -> str:
+        self.buf += text
+        out = []
+        while self.buf:
+            if self.mode == "text":
+                i = self.buf.find(self.CALL)
+                if i < 0:
+                    keep = max((k for k in range(1, len(self.CALL)) if self.buf.endswith(self.CALL[:k])), default=0)
+                    emit = self.buf[:len(self.buf) - keep]
+                    if emit:
+                        self._tail = (self._tail + emit)[-16:]
+                        if "</think>" in self._tail:
+                            self.open = False
+                        out.append(emit)
+                    self.buf = self.buf[len(self.buf) - keep:]
+                    break
+                if i:
+                    emit = self.buf[:i]
+                    self._tail = (self._tail + emit)[-16:]
+                    if "</think>" in self._tail:
+                        self.open = False
+                    out.append(emit)
+                self.buf = self.buf[i + len(self.CALL):]
+                self.mode = "name"
+                self.name = ""
+            elif self.mode == "name":
+                s = self.buf.lstrip()
+                if not self.name and s.startswith("[") and not self.ARGS.startswith(s) and not self.CALL_ID.startswith(s):
+                    self.mode = "json_arr"
+                    continue
+                ia = self.buf.find(self.ARGS)
+                ic = self.buf.find(self.CALL_ID)
+                hits = [(p, m) for p, m in ((ia, self.ARGS), (ic, self.CALL_ID)) if p >= 0]
+                if hits:
+                    p, m = min(hits)
+                    self.name += self.buf[:p]
+                    self.buf = self.buf[p + len(m):]
+                    self.mode = "args" if m == self.ARGS else "call_id"
+                    continue
+                keep = max((k for m in (self.ARGS, self.CALL_ID) for k in range(1, len(m)) if self.buf.endswith(m[:k])),
+                           default=0)
+                self.name += self.buf[:len(self.buf) - keep]
+                self.buf = self.buf[len(self.buf) - keep:]
+                break
+            elif self.mode == "call_id":
+                ia = self.buf.find(self.ARGS)
+                if ia >= 0:
+                    self.buf = self.buf[ia + len(self.ARGS):]
+                    self.mode = "args"
+                    continue
+                keep = max((k for k in range(1, len(self.ARGS)) if self.buf.endswith(self.ARGS[:k])), default=0)
+                self.buf = self.buf[len(self.buf) - keep:]
+                break
+            elif self.mode == "args":
+                st = self._scan_balanced("{", "}")
+                if st == "done":
+                    out.append(self._flush_args())
+                elif st == "more":
+                    break
+                else:
+                    rem = self.buf
+                    self.buf = ""
+                    name = self.name
+                    self._reset_call()
+                    out.append(self._close_think() + f"{self.CALL}{name}{self.ARGS}{rem}")
+            elif self.mode == "json_arr":
+                st = self._scan_balanced("[", "]")
+                if st == "done":
+                    out.append(self._flush_json_arr())
+                elif st == "more":
+                    break
+                else:
+                    rem = self.buf
+                    self.buf = ""
+                    self._reset_call()
+                    out.append(self._close_think() + self.CALL + rem)
+        return "".join(out)
+
+    def finish(self) -> str:
+        out = []
+        if self.mode == "text":
+            if self.buf:
+                out.append(self.buf)
+                self.buf = ""
+        elif self.mode == "args":
+            self.body += self.buf
+            self.buf = ""
+            out.append(self._flush_args())
+        elif self.mode == "json_arr":
+            self.body += self.buf
+            self.buf = ""
+            out.append(self._flush_json_arr())
+        else:
+            rem = self.name + self.buf
+            self.buf = ""
+            self._reset_call()
+            if rem.strip():
+                out.append(self._close_think() + self.CALL + rem)
+        return "".join(out)
+
+
 class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back
     until it is complete, so clients never see `<tool_` or `</thi`."""
@@ -1781,7 +2007,7 @@ class OutputParser:
                  dsml: bool = False, strict_tools: bool = False, single_tool: bool = False, minimax: bool = False,
                  token_only_end: bool = False, unions: bool = False, inkling: bool = False,
                  inkling_note: bool = False, quoted_think_end: bool = False, qwen4: bool = False,
-                 reject_tool_protocol: bool = False):
+                 reject_tool_protocol: bool = False, mistral: bool = False):
         self.state = "reasoning" if thinking else "content"
         # token_only_end: the vocabulary has the end of thinking as a token (DeepSeek's), so only that token closes the
         # reasoning - the text "</think>" in it does not (a model that quotes the tag while it talks about it, as in
@@ -1797,11 +2023,12 @@ class OutputParser:
         # DeepSeek-V4.1's tool calls, read as GLM's (DsmlRewriter); MiniMax-M3.1's the same way (MinimaxRewriter):
         # both send JSON values, so the parser takes them without the tools' schemas
         self.dsml = DsmlRewriter() if dsml else MinimaxRewriter(tools) if minimax else \
-            InklingRewriter(thinking, note=inkling_note) if inkling else None   # (Inkling 2: its typed segments)
+            InklingRewriter(thinking, note=inkling_note) if inkling else \
+            MistralRewriter(thinking) if mistral else None
         self.buf = ""
         self._call_resume = 0        # where the CALL_END search in call state resumes (see _feed)
         self.lead = False
-        self.schemas = {} if dsml or minimax or inkling else {t.get("name"): t for t in tools or []}
+        self.schemas = {} if dsml or minimax or inkling or mistral else {t.get("name"): t for t in tools or []}
         # stream_tools: a tool call is also reported while it is being written - "tool_start" (its name and id) as
         # soon as the name is known, then "tool_args" pieces of its JSON arguments (string parameters character by
         # character; other types whole, once complete) - before the final "tool_call".  Without it, a client sees
