@@ -6933,6 +6933,7 @@ __global__ void gdp_conv_batch_pf_kernel(const float * __restrict__ qkv, const f
 //   Thus D(p, s) = D_tok(p/3, s/3) (16x16 table) and Wq is rectangular 16x48 (3x smaller than expanded GDN).
 
 static constexpr int    kGdpWyCT          = 16;
+static constexpr int    kIdxDynRows       = 512;  // MAYA_NC_IDX_DYN=1: max prompt rows per indexer/attention step
 #if defined(MAYA_USE_SYCL)
 static constexpr int    kGdpWyWaveChunks  = 4;       // 64 tokens/wave -> 6.68 MiB fits Arc B580 18 MiB L2 (aliases w.qkv)
 #else
@@ -14815,13 +14816,16 @@ __device__ __forceinline__ int nc_mt_mxfp4_unpack4(uint32_t w, int sh) {
 // and outputs; the activations are quant_x_q8_kernel's int8 blocks. blockIdx.y is a tile number: each block finds
 // the expert and first pair of its tile from exp_off (n_uniq <= 512); blocks past the last tile return. 256 threads,
 // each keeps 8 rows x 4 pairs; the K loop goes one 32-value block at a time through ping-pong LDS with XOR swizzles.
-template <bool DOWN>
+// OUT_Q8 (up only, MAYA_NC_MOE_Q8_EPI=1, n_out % 128 == 0): write the result as quant_x_q8_v4_kernel would quantize
+// it (int8 yq [pair][n_out], scales yd [pair][n_out / 32]), the down projection's input, instead of the FP32 y.
+template <bool DOWN, bool OUT_Q8 = false>
 __global__ __launch_bounds__(256) void moe_mxfp4_grouped_tiled_kernel(
         const uint8_t * __restrict__ W, const uint8_t * const * __restrict__ table, uint64_t expert_stride,
         int n_in, int n_out, int k, const int32_t * __restrict__ uniq_eids, const int32_t * __restrict__ exp_off,
         const int32_t * __restrict__ sorted_pairs, const int32_t * __restrict__ d_n_uniq,
         const float * __restrict__ wts, const int8_t * __restrict__ xq, const float * __restrict__ xd,
-        float * __restrict__ y) {
+        float * __restrict__ y, int8_t * __restrict__ yq = nullptr, float * __restrict__ yd = nullptr) {
+    static_assert(!(DOWN && OUT_Q8), "the int8 output is the up projection's");
     __shared__ int32_t smW[2][8][128];
     __shared__ float   smWd[2][128];
     __shared__ int32_t smX[2][8][64];
@@ -14973,6 +14977,41 @@ __global__ __launch_bounds__(256) void moe_mxfp4_grouped_tiled_kernel(
         }
     }
 
+    if constexpr (OUT_Q8) {
+        // The 4 lanes with the same lane >> 2 hold rows r_blk + (wv & 3) * 32 .. +31 of the same 4 pairs: one block.
+        // Same values (clamped relu2), amax, scale and rounding as quant_x_q8_v4_kernel on the FP32 result.
+        const int r0 = r_blk + tr * 8;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int pr = s_pair[tc * 4 + j];
+            float v[8];
+            float amax = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float tv = 16.0f * tanhf(acc[i][j] / 16.0f);
+                const float rv = fmaxf(tv, 0.0f);
+                v[i] = rv * rv;
+                amax = fmaxf(amax, fabsf(v[i]));
+            }
+            amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+            amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+            const float d  = amax / 127.0f;
+            const float id = amax > 1e-30f ? (127.0f / amax) : 0.0f;
+            uint32_t p0 = 0u, p1 = 0u;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int q0 = min(127, max(-127, (int) rintf(v[i] * id)));
+                const int q1 = min(127, max(-127, (int) rintf(v[i + 4] * id)));
+                p0 |= ((uint32_t) (uint8_t) (int8_t) q0) << (8 * i);
+                p1 |= ((uint32_t) (uint8_t) (int8_t) q1) << (8 * i);
+            }
+            if (pr >= 0 && r0 < n_out) {
+                *reinterpret_cast<uint2 *>(yq + (size_t) pr * (size_t) n_out + r0) = make_uint2(p0, p1);
+                if ((lane & 3) == 0) { yd[(size_t) pr * (size_t) (n_out >> 5) + (r0 >> 5)] = d; }
+            }
+        }
+        return;
+    }
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int col = tc * 4 + j;
@@ -19351,6 +19390,7 @@ struct Workspace {
     float * ar_dma_sc_d = nullptr;
     float * ar_dma_sc_d1 = nullptr;
     int     idx_score_stride = 0, idx_batch_cap = 1, mqa_batch_cap = 8;
+    int     idx_dyn_rows = 0;  // MAYA_NC_IDX_DYN=1: prompt rows per indexer/attention step (sel and top-k state sized for it)
     float * exp_up = nullptr, * router_wts = nullptr;
     float * ov_latent = nullptr, * ov_rwts = nullptr;
     int32_t * ov_rids = nullptr;
@@ -23760,7 +23800,12 @@ class cuda_backend final : public backend {
             w.mqa_batch_cap    = mqa_cap_for(batch_max_, idx_batch_max_);
             w.scores_idx       = w.take((size_t) w.idx_batch_cap * (size_t) w.idx_score_stride);
             w.scores_attn      = w.take((size_t) (h_w * topk_));
-            const size_t topk_cap = (size_t) std::max(w.idx_batch_cap, kVerifyWindow);
+            // MAYA_NC_IDX_DYN=1 (prompts): the indexer/top-k/attention loop takes as many rows per step as fit in the
+            // same scores_idx buffer when its row stride is the visible length (p0 + B) instead of n_ctx, up to
+            // kIdxDynRows; sel and the top-k state are sized for those rows (a few MiB).
+            static const bool idx_dyn = (env_flag("MAYA_NC_IDX_DYN") == 1);
+            w.idx_dyn_rows = idx_dyn ? std::min<int>(batch_max_, kIdxDynRows) : 0;
+            const size_t topk_cap = (size_t) std::max({w.idx_batch_cap, kVerifyWindow, w.idx_dyn_rows});
             w.sel              = w.take_i(topk_cap * (size_t) topk_);
             w.idx_topk_hist    = reinterpret_cast<uint32_t *>(w.take_i(topk_cap * 2048u));
             w.idx_topk_state   = reinterpret_cast<uint32_t *>(w.take_i(topk_cap * 4u));
@@ -31949,6 +31994,7 @@ class cuda_backend final : public backend {
             if (n_gpu_u > 0 || n_stage_u > 0) {
                 NCCK(cudaMemsetAsync(w.buf_a, 0, (size_t) n_pairs * (size_t) L_ * sizeof(float), st));
             }
+            bool moe_q8_epi = false;
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
             if (w.has_wmma && ((n_gpu_u > 0 && T >= 32) || n_stage_u > 0)) {
                 prep_x_f16_kernel<<<T, 256, 0, st>>>(w.latent, (int) L_, w.x16, w.x16_scale, (int) L_);
@@ -31969,7 +32015,13 @@ class cuda_backend final : public backend {
                 w.x16_bf16_src = nullptr;
                 NCCK(cudaGetLastError());
             }
-            if (!w.has_wmma && n_stage_u > 0) {
+            // MAYA_NC_MOE_Q8_EPI=1 (prompts, tiled MXFP4 experts, no WMMA): the up projections write their int8 output
+            // (the down projections' input) directly, the VRAM experts read the latent from lat_xq like the staged ones.
+            static const bool moe_q8_epi_env = (env_flag("MAYA_NC_MOE_Q8_EPI") == 1);
+            moe_q8_epi = moe_q8_epi_env && !w.has_wmma && nc_moe_tiled_on() && T > 8 &&
+                                    w.lat_xq != nullptr && w.lat_xd != nullptr && (L_ % 32) == 0 && (Fx_ % 128) == 0 &&
+                                    l.ffn_up_exps.type == T_MXFP4 && l.ffn_down_exps.type == T_MXFP4;
+            if (!w.has_wmma && (n_stage_u > 0 || (moe_q8_epi && n_gpu_u > 0))) {
                 // MAYA_NC_DP4A_STAGE: the staged experts' latent, quantized once (w.xq is reused by the VRAM experts).
                 quant_x_q8_kernel<<<dim3((unsigned) grid_for((int) (L_ >> 5), 8), (unsigned) T, 1u), 256, 0, st>>>(
                     w.latent, (int) L_, w.lat_xq, w.lat_xd, (int) L_);
@@ -32078,9 +32130,11 @@ class cuda_backend final : public backend {
                 } else
 #endif
                 {
-                    quant_x_q8_kernel<<<dim3((unsigned) grid_for((int) (L_ >> 5), 8), (unsigned) T, 1u), 256, 0, st>>>(
-                        w.latent, (int) L_, w.xq, w.xd, (int) L_);
-                    NCCK(cudaGetLastError());
+                    if (!moe_q8_epi) {
+                        quant_x_q8_kernel<<<dim3((unsigned) grid_for((int) (L_ >> 5), 8), (unsigned) T, 1u), 256, 0, st>>>(
+                            w.latent, (int) L_, w.xq, w.xd, (int) L_);
+                        NCCK(cudaGetLastError());
+                    }
 #if defined(MAYA_USE_SYCL)
                     const int grp_r = 8;
 #else
@@ -32094,7 +32148,16 @@ class cuda_backend final : public backend {
 #else
                     const bool moe_tiled = false;
 #endif
-                    if (moe_tiled) {
+                    if (moe_tiled && moe_q8_epi) {
+#if defined(MAYA_USE_HIP)
+                        moe_mxfp4_grouped_tiled_kernel<false, true><<<dim3((unsigned) ((Fx_ + 127) / 128), nc_moe_tiled_grid_y(g_tot, n_gpu_u), 1u), 256, 0, st>>>(
+                            l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, (int) k_,
+                            w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, nullptr,
+                            reinterpret_cast<const int8_t *>(w.lat_xq), w.lat_xd, nullptr,
+                            reinterpret_cast<int8_t *>(w.xq), w.xd);
+                        NCCK(cudaGetLastError());
+#endif
+                    } else if (moe_tiled) {
 #if defined(MAYA_USE_HIP)
                         moe_mxfp4_grouped_tiled_kernel<false><<<dim3((unsigned) ((Fx_ + 127) / 128), nc_moe_tiled_grid_y(g_tot, n_gpu_u), 1u), 256, 0, st>>>(
                             l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, (int) k_,
@@ -32118,7 +32181,7 @@ class cuda_backend final : public backend {
                         // Only the VRAM experts' rows: the tiled down projection reads those, and the staged and CPU
                         // experts' rows are not written by the up projection above (staging quantizes its own).
 #if defined(MAYA_USE_HIP)
-                        if (g_tot > 0) {
+                        if (g_tot > 0 && !moe_q8_epi) {
                             quant_x_q8_v4_kernel<<<dim3((unsigned) grid_for((int) (Fx_ >> 5), 32), (unsigned) g_tot, 1u), 256, 0, st>>>(
                                 w.exp_up, (int) Fx_, w.xq, w.xd, (int) Fx_, w.moe_sorted_pairs);
                         }
@@ -32227,7 +32290,13 @@ class cuda_backend final : public backend {
                     // (16 rows per block); MXFP4 only, see can_stage_wmma.
                     const int n_batch_p = moe_stage_off_[(size_t) (b + bc)] - base_p;
                     const bool stage_tiled = nc_moe_tiled_on() && (L_ % 32) == 0 && (Fx_ % 32) == 0;
-                    if (stage_tiled) {
+                    if (stage_tiled && moe_q8_epi) {
+                        moe_mxfp4_grouped_tiled_kernel<false, true><<<dim3((unsigned) ((Fx_ + 127) / 128), nc_moe_tiled_grid_y(n_batch_p, bc), 1u), 256, 0, st>>>(
+                            d.stage_up_d[bank], nullptr, l.up_stride, (int) L_, (int) Fx_, (int) k_,
+                            d.stage_meta_d[bank], d.stage_meta_d[bank] + kOffPos, w.moe_sorted_pairs + g_tot + base_p,
+                            d.stage_meta_d[bank] + kNuniqPos, nullptr, reinterpret_cast<const int8_t *>(w.lat_xq),
+                            w.lat_xd, nullptr, reinterpret_cast<int8_t *>(w.xq), w.xd);
+                    } else if (stage_tiled) {
                         moe_mxfp4_grouped_tiled_kernel<false><<<dim3((unsigned) ((Fx_ + 127) / 128), nc_moe_tiled_grid_y(n_batch_p, bc), 1u), 256, 0, st>>>(
                             d.stage_up_d[bank], nullptr, l.up_stride, (int) L_, (int) Fx_, (int) k_,
                             d.stage_meta_d[bank], d.stage_meta_d[bank] + kOffPos, w.moe_sorted_pairs + g_tot + base_p,
@@ -32240,7 +32309,9 @@ class cuda_backend final : public backend {
                             d.stage_meta_d[bank] + kNuniqPos, w.lat_xq, w.lat_xd, w.exp_up);
                     }
                     NCCK(cudaGetLastError());
-                    if (n_batch_p > 0 && stage_tiled && (Fx_ % 4) == 0) {
+                    if (n_batch_p > 0 && stage_tiled && moe_q8_epi) {
+                        // written by the up projection above
+                    } else if (n_batch_p > 0 && stage_tiled && (Fx_ % 4) == 0) {
                         quant_x_q8_v4_kernel<<<dim3((unsigned) grid_for((int) (Fx_ >> 5), 32), (unsigned) n_batch_p, 1u), 256, 0, st>>>(
                             w.exp_up, (int) Fx_, w.xq, w.xd, (int) Fx_, w.moe_sorted_pairs + g_tot + base_p);
                         NCCK(cudaGetLastError());
@@ -33879,8 +33950,22 @@ class cuda_backend final : public backend {
         } else if (!use_d_pos0 && T > 8 && w.idx_batch_cap > 1 && D_ <= 256 && Vd_ <= 256 && Id_ <= 256) {
             static const bool no_hip_wmma_idx = (env_flag("MAYA_NC_NO_HIP_WMMA_IDX") == 1);
             const int idx_step = std::max<int>(idx_batch_max_, w.idx_batch_cap);
-            for (int t0 = 0; t0 < T; t0 += idx_step) {
-                const int B = std::min<int>(idx_step, T - t0);
+            const size_t idx_cap_fl = (size_t) w.idx_batch_cap * (size_t) w.idx_score_stride;
+            for (int t0 = 0; t0 < T;) {
+                int B = std::min<int>(idx_step, T - t0);
+                int sc_stride = w.idx_score_stride;
+                if (w.idx_dyn_rows > idx_step) {
+                    // largest step (a multiple of 64, or the tail) whose rows fit at stride round4(p0 + B)
+                    int Bd = std::min<int>(w.idx_dyn_rows, T - t0);
+                    auto dyn_stride = [&](int b) { return (int) ((pos0 + (int64_t) t0 + (int64_t) b + 3) & ~(int64_t) 3); };
+                    while (Bd > B && (size_t) Bd * (size_t) dyn_stride(Bd) > idx_cap_fl) {
+                        Bd = std::max(B, ((Bd - 1) / 64) * 64);
+                    }
+                    if (Bd > B) {
+                        B = Bd;
+                        sc_stride = dyn_stride(Bd);
+                    }
+                }
                 const int64_t p0 = pos0 + (int64_t) t0;
                 const int max_vis = (int) (p0 + (int64_t) B);
                 if (max_vis > (int) topk_) {
@@ -33890,7 +33975,7 @@ class cuda_backend final : public backend {
                             indexer_scores_wmma_128_f16_kernel<<<dim3((unsigned) grid_for(max_vis, 64),
                                                                       (unsigned) grid_for(B, 16), 1u), 256, 0, st>>>(
                                 w.idx_q + (size_t) t0 * iqdim, w.idx_w + (size_t) t0 * Ih_, kv.idx_k, w.scores_idx,
-                                w.idx_score_stride, B, (int) (p0 + 1));
+                                sc_stride, B, (int) (p0 + 1));
                         } else
 #endif
                         {
@@ -33899,28 +33984,28 @@ class cuda_backend final : public backend {
                                 indexer_scores_tiled64_f16_kernel<<<
                                     dim3((unsigned) grid_for(max_vis, 64), (unsigned) grid_for(B, 64), 1u), 256, 0, st>>>(
                                     w.idx_q + (size_t) t0 * iqdim, w.idx_w + (size_t) t0 * Ih_, kv.idx_k, w.scores_idx,
-                                    p0, w.idx_score_stride, B);
+                                    p0, sc_stride, B);
                             } else {
                                 indexer_scores_batch_tiled_f16_kernel<<<
                                     dim3((unsigned) grid_for(max_vis, 8), (unsigned) grid_for(B, 8), 1u), 256, 0, st>>>(
                                     w.idx_q + (size_t) t0 * iqdim, w.idx_w + (size_t) t0 * Ih_, kv.idx_k, w.scores_idx,
-                                    p0, w.idx_score_stride, B);
+                                    p0, sc_stride, B);
                             }
                         }
                     } else {
                         const int idx_blocks = std::min(512, grid_for(max_vis, 8));
                         indexer_scores_batch_kernel<<<dim3((unsigned) idx_blocks, (unsigned) B, 1), 256, 0, st>>>(
                             w.idx_q + (size_t) t0 * iqdim, w.idx_w + (size_t) t0 * Ih_, kv.idx_k, w.scores_idx,
-                            p0, w.idx_score_stride, (int) Ih_, (int) Id_, idx_mode);
+                            p0, sc_stride, (int) Ih_, (int) Id_, idx_mode);
                     }
                     NCCK(cudaGetLastError());
                     if (!no_hip_wmma_idx) {
                         const int topk_p = pick_topk_splits(w, B, max_vis, /*use_d_pos0=*/false);
-                        launch_indexer_topk(w, w.scores_idx, w.idx_score_stride, (int) (p0 + 1), t0, B,
+                        launch_indexer_topk(w, w.scores_idx, sc_stride, (int) (p0 + 1), t0, B,
                                             (int) topk_, w.sel, nullptr, st, topk_p, /*pass0_fused=*/false);
                     } else {
                         indexer_topk_batch_kernel<<<B, 256, 0, st>>>(
-                            w.scores_idx, p0, w.idx_score_stride, (int) topk_, w.sel);
+                            w.scores_idx, p0, sc_stride, (int) topk_, w.sel);
                         NCCK(cudaGetLastError());
                     }
                     if (mode == 1 && D_ == 256 && Vd_ == 256 && H_ <= 16) {
@@ -33944,6 +34029,7 @@ class cuda_backend final : public backend {
                     }
                 }
                 NCCK(cudaGetLastError());
+                t0 += B;
             }
         } else {
             run_sparse_attn_core(kv, w, (int) H_, pos0, T, use_sel, use_d_pos0, st, mode);
