@@ -38432,6 +38432,75 @@ class cuda_backend final : public backend {
             const size_t up_ps = (size_t) l.up_part_stride;
             const size_t dn_ps = (size_t) l.dn_part_stride;
             const int    bcap  = std::max(1, d.swap_batch_cap);
+#if defined(MAYA_USE_HIP)
+            // MAYA_NC_PROMOTE_DMA=1 (page-locked RAM arena, MAYA_NC_PIN_RAM=1): swap by DMA alone. The evicted
+            // expert goes to the idle first staging bank (device to device), the promoted one comes straight from its
+            // RAM slot, and the evicted one goes from the bank into that slot, all in order on one stream: no host
+            // memcpy through the bounce buffers, about 3x faster swaps. All streams are idle here.
+            static const bool promote_dma = (env_flag("MAYA_NC_PROMOTE_DMA") == 1);
+            if (promote_dma && l.ram_pinned && d.stage_banks > 0 && d.stage_up_d[0] && d.stage_dn_d[0] &&
+                bcap <= DevCtx::kStageBatch) {
+                if (d.copy_stream) { NCCK(cudaStreamSynchronize(d.copy_stream)); }
+                if (d.copy_d2h_stream) { NCCK(cudaStreamSynchronize(d.copy_d2h_stream)); }
+                for (size_t b0 = 0; b0 < batch.size(); b0 += (size_t) bcap) {
+                    const size_t bn = std::min<size_t>((size_t) bcap, batch.size() - b0);
+                    for (size_t j = 0; j < bn; ++j) {
+                        const SwapPair & sp = batch[b0 + j];
+                        NCCK(cudaMemcpyAsync(d.stage_up_d[0] + j * (size_t) l.up_stride,
+                                             l.up_vram_d + (size_t) sp.vslot * l.up_stride, l.up_stride,
+                                             cudaMemcpyDeviceToDevice, 0));
+                        NCCK(cudaMemcpyAsync(d.stage_dn_d[0] + j * (size_t) l.dn_stride,
+                                             l.dn_vram_d + (size_t) sp.vslot * l.dn_stride, l.dn_stride,
+                                             cudaMemcpyDeviceToDevice, 0));
+                    }
+                    for (size_t j = 0; j < bn; ++j) {
+                        const SwapPair & sp = batch[b0 + j];
+                        uint8_t * v_up = l.up_vram_d + (size_t) sp.vslot * l.up_stride;
+                        uint8_t * v_dn = l.dn_vram_d + (size_t) sp.vslot * l.dn_stride;
+                        for (int X = 0; X < nh; ++X) {
+                            NCCK(cudaMemcpyAsync(v_up + (size_t) X * up_ps, l.up_ram_parts[X] + (size_t) sp.rslot * up_ps,
+                                                 up_ps, cudaMemcpyHostToDevice, 0));
+                            NCCK(cudaMemcpyAsync(v_dn + (size_t) X * dn_ps, l.dn_ram_parts[X] + (size_t) sp.rslot * dn_ps,
+                                                 dn_ps, cudaMemcpyHostToDevice, 0));
+                        }
+                    }
+                    for (size_t j = 0; j < bn; ++j) {
+                        const SwapPair & sp = batch[b0 + j];
+                        for (int X = 0; X < nh; ++X) {
+                            NCCK(cudaMemcpyAsync(l.up_ram_parts[X] + (size_t) sp.rslot * up_ps,
+                                                 d.stage_up_d[0] + j * (size_t) l.up_stride + (size_t) X * up_ps, up_ps,
+                                                 cudaMemcpyDeviceToHost, 0));
+                            NCCK(cudaMemcpyAsync(l.dn_ram_parts[X] + (size_t) sp.rslot * dn_ps,
+                                                 d.stage_dn_d[0] + j * (size_t) l.dn_stride + (size_t) X * dn_ps, dn_ps,
+                                                 cudaMemcpyDeviceToHost, 0));
+                        }
+                    }
+                    NCCK(cudaStreamSynchronize(0));
+                    for (size_t j = 0; j < bn; ++j) {
+                        const SwapPair & sp = batch[b0 + j];
+                        uint8_t * v_up = l.up_vram_d + (size_t) sp.vslot * l.up_stride;
+                        uint8_t * v_dn = l.dn_vram_d + (size_t) sp.vslot * l.dn_stride;
+                        l.exp_tier[sp.out_eid] = 1u;
+                        l.backing_tier[sp.out_eid] = 1u;
+                        l.vram_slot_of[sp.out_eid] = -1;
+                        l.ram_slot_of[sp.out_eid] = sp.rslot;
+                        if ((size_t) sp.rslot < l.ram_slot_eid.size()) { l.ram_slot_eid[(size_t) sp.rslot] = sp.out_eid; }
+                        l.up_ptrs_h[sp.out_eid] = nullptr;
+                        l.dn_ptrs_h[sp.out_eid] = nullptr;
+
+                        l.exp_tier[sp.in_eid] = 0u;
+                        l.backing_tier[sp.in_eid] = 0u;
+                        l.ram_slot_of[sp.in_eid] = -1;
+                        l.vram_slot_of[sp.in_eid] = (int32_t) sp.vslot;
+                        l.vram_slot_eid[sp.vslot] = (int32_t) sp.in_eid;
+                        l.up_ptrs_h[sp.in_eid] = v_up;
+                        l.dn_ptrs_h[sp.in_eid] = v_dn;
+                    }
+                    swapped += (int) bn;
+                }
+                batch.clear();
+            }
+#endif
             for (size_t b0 = 0; b0 < batch.size(); b0 += (size_t) bcap) {
                 const size_t bn = std::min<size_t>((size_t) bcap, batch.size() - b0);
                 for (size_t j = 0; j < bn; ++j) {
