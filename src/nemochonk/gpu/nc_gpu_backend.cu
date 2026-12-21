@@ -10127,6 +10127,144 @@ __global__ void attn_causal_mqa_256_f16_kernel(const float * __restrict__ q_all,
     }
 }
 
+// Wave32 all-lane sum / max without LDS: DPP quad_perm [1,0,3,2], [2,3,0,1], row_half_mirror, row_mirror, then
+// v_permlanex16 across the two 16-lane rows. Every lane ends with the same value.
+__device__ __forceinline__ float nc_dpp_sum32(float v) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0xB1, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x4E, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x141, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x140, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
+    return v;
+#else
+    return nc_warp_sum(v);
+#endif
+}
+__device__ __forceinline__ float nc_dpp_max32(float v) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0xB1, 0xF, 0xF, true)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x4E, 0xF, 0xF, true)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x141, 0xF, 0xF, true)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x140, 0xF, 0xF, true)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false)));
+    return v;
+#else
+    return nc_warp_max(v);
+#endif
+}
+
+__global__ void attn_causal_mqa_256_f16_dpp_kernel(const float * __restrict__ q_all, const uint8_t * __restrict__ k_cache,
+                                               const uint8_t * __restrict__ v_cache, float * __restrict__ out_all,
+                                               int64_t pos0, int H, float scale,
+                                               const int32_t * __restrict__ sel_all = nullptr, int topk = 0,
+                                               const uint8_t * __restrict__ k_ram = nullptr,
+                                               const uint8_t * __restrict__ v_ram = nullptr,
+                                               int64_t kv_res = 0, int64_t ring_lo = 0) {
+    __shared__ __half  sh_k[32][256];
+    __shared__ __half  sh_v[32][256];
+    __shared__ int32_t sh_key[32];
+
+    const int t     = (int) blockIdx.y;
+    const int tid   = (int) threadIdx.x;
+    const int h     = tid >> 5;
+    const int lane  = tid & 31;
+    const int n_vis = (int) (pos0 + (int64_t) t + 1);
+    const bool use_sel = (sel_all != nullptr) && (n_vis > topk);
+    const int n_sel = use_sel ? topk : n_vis;
+    const int32_t * sel_row = use_sel ? (sel_all + (size_t) t * (size_t) topk) : nullptr;
+
+    float4 q0{0.0f, 0.0f, 0.0f, 0.0f}, q1{0.0f, 0.0f, 0.0f, 0.0f};
+    if (h < H) {
+        const float4 * qp = reinterpret_cast<const float4 *>(q_all + ((size_t) t * (size_t) H + (size_t) h) * 256u);
+        q0 = qp[lane * 2 + 0];
+        q1 = qp[lane * 2 + 1];
+    }
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
+    float m_i = -3.402823466e+38f;
+    float l_i = 0.0f;
+
+    // Software-pipelined K/V tiles (blockDim == 512, H == 16): each thread holds the 2 K and 2 V 16-byte pieces of the
+    // next 32-key tile in registers while the block computes on the current one in LDS.
+    uint4 pk[2], pv[2];
+    auto fetch = [&](int jn) {
+        const int ln = (n_sel - jn < 32) ? (n_sel - jn) : 32;
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int idx = tid + r * 512;
+            const int s = idx >> 5;
+            const int c = idx & 31;
+            if (s < ln) {
+                const int64_t ki = use_sel ? (int64_t) sel_row[jn + s] : (int64_t) (jn + s);
+                pk[r] = reinterpret_cast<const uint4 *>(kv_row_ptr(k_cache, k_ram, kv_res, ring_lo, ki, 512u))[c];
+                pv[r] = reinterpret_cast<const uint4 *>(kv_row_ptr(v_cache, v_ram, kv_res, ring_lo, ki, 512u))[c];
+            }
+        }
+    };
+    if (n_sel > 0) { fetch(0); }
+    for (int j0 = 0; j0 < n_sel; j0 += 32) {
+        const int lim = (n_sel - j0 < 32) ? (n_sel - j0) : 32;
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int idx = tid + r * 512;
+            const int s = idx >> 5;
+            const int c = idx & 31;
+            if (s < lim) {
+                reinterpret_cast<uint4 *>(sh_k[s])[c] = pk[r];
+                reinterpret_cast<uint4 *>(sh_v[s])[c] = pv[r];
+            }
+        }
+        __syncthreads();
+        if (j0 + 32 < n_sel) { fetch(j0 + 32); }
+
+        if (h < H) {
+            float my_sc = -3.402823466e+38f;
+            for (int s = 0; s < lim; ++s) {
+                const uint4 kv4 = reinterpret_cast<const uint4 *>(sh_k[s])[lane];
+                const __half * kh = reinterpret_cast<const __half *>(&kv4);
+                float dot = q0.x * __half2float(kh[0]) + q0.y * __half2float(kh[1])
+                          + q0.z * __half2float(kh[2]) + q0.w * __half2float(kh[3])
+                          + q1.x * __half2float(kh[4]) + q1.y * __half2float(kh[5])
+                          + q1.z * __half2float(kh[6]) + q1.w * __half2float(kh[7]);
+                dot = nc_dpp_sum32(dot);
+                if (lane == s) { my_sc = dot * scale; }
+            }
+            const float bmax  = nc_dpp_max32(my_sc);
+            const float tmax  = fmaxf(m_i, bmax);
+            const float alpha = (l_i > 0.0f) ? expf(m_i - tmax) : 0.0f;
+            const float my_p  = (lane < lim) ? expf(my_sc - tmax) : 0.0f;
+            const float tsum  = l_i * alpha + nc_dpp_sum32(my_p);
+            m_i = tmax;
+            l_i = tsum;
+            o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
+            o4 *= alpha; o5 *= alpha; o6 *= alpha; o7 *= alpha;
+
+            for (int s = 0; s < lim; ++s) {
+                #if defined(__HIP_DEVICE_COMPILE__)
+                const float ps = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(my_p), s));
+#else
+                const float ps = __shfl_sync(0xffffffffu, my_p, s);
+#endif
+                const uint4 vv4 = reinterpret_cast<const uint4 *>(sh_v[s])[lane];
+                const __half * vh = reinterpret_cast<const __half *>(&vv4);
+                o0 += ps * __half2float(vh[0]); o1 += ps * __half2float(vh[1]);
+                o2 += ps * __half2float(vh[2]); o3 += ps * __half2float(vh[3]);
+                o4 += ps * __half2float(vh[4]); o5 += ps * __half2float(vh[5]);
+                o6 += ps * __half2float(vh[6]); o7 += ps * __half2float(vh[7]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (h < H) {
+        const float inv = 1.0f / l_i;
+        float4 * op = reinterpret_cast<float4 *>(out_all + ((size_t) t * (size_t) H + (size_t) h) * 256u);
+        op[lane * 2 + 0] = make_float4(o0 * inv, o1 * inv, o2 * inv, o3 * inv);
+        op[lane * 2 + 1] = make_float4(o4 * inv, o5 * inv, o6 * inv, o7 * inv);
+    }
+}
+
 #if defined(MAYA_USE_HIP) && defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
 // RDNA3/3.5/4 FP16 WMMA Flash-Attention MQA kernel for H == 16, D == 256, Vd == 256, f16 KV cache.
 // 128 threads (4 warps), 30.5 KiB LDS -> 2 WG/CU: computes Q[16x256]*K[32x256]^T and P[16x32]*V[32x256]
@@ -33717,6 +33855,13 @@ class cuda_backend final : public backend {
                 return;
             }
 #endif
+            static const bool attn_dpp = (env_flag("MAYA_NC_ATTN_DPP") == 1);
+            if (attn_dpp && H_ == 16) {
+                attn_causal_mqa_256_f16_dpp_kernel<<<dim3(1u, (unsigned) B_in, 1u), 512u, 0, st>>>(
+                    q_ptr, kv.k, kv.v, o_ptr, p0_in, (int) H_, attn_scale_, sel_ptr, tk,
+                    k_ram_w, v_ram_w, kv_res, ring_lo_batch);
+                return;
+            }
             attn_causal_mqa_256_f16_kernel<<<dim3(1u, (unsigned) B_in, 1u), (unsigned) (H_ * 32), 0, st>>>(
                 q_ptr, kv.k, kv.v, o_ptr, p0_in, (int) H_, attn_scale_, sel_ptr, tk,
                 k_ram_w, v_ram_w, kv_res, ring_lo_batch);
