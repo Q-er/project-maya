@@ -20241,7 +20241,9 @@ class cuda_backend final : public backend {
                                        : std::min<int>(512, std::max<int>(kBatchMax, (int) opt.n_ubatch));
             if (const char * bm_env = std::getenv("MAYA_NC_BATCH_MAX")) {
                 const int bm = std::atoi(bm_env);
-                if (bm >= kBatchMax && bm <= 2048) { pre_hip_batch_max = bm; }
+                // Up to 4096 when asked for: a prompt then reads each RAM expert half as often (CPU lane and
+                // stage DMA alike); the extra workspace comes out of the VRAM expert cache (accounted below).
+                if (bm >= kBatchMax && bm <= 4096) { pre_hip_batch_max = bm; }
             } else if (headroom >= (2ull << 30)) {
                 while (pre_hip_batch_max * 2 <= target_cap) {
                     const int next_b = pre_hip_batch_max * 2;
