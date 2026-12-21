@@ -2165,6 +2165,33 @@ __global__ void quant_x_q8_indexed_kernel(const float * __restrict__ x, int x_st
         xd[(size_t) t * nb + b] = d;
     }
 }
+
+// Same int8 blocks and scales as quant_x_q8_kernel / quant_x_q8_indexed_kernel, 4 values per thread: 8 threads per
+// 32-value block, 32 blocks (1024 values) per 256-thread workgroup. Row r = rows ? rows[blockIdx.y] : blockIdx.y.
+// Needs x 16-byte aligned, x_stride % 4 == 0 and n_in % 32 == 0.
+__global__ __launch_bounds__(256) void quant_x_q8_v4_kernel(const float * __restrict__ x, int x_stride,
+                                                            int32_t * __restrict__ xq, float * __restrict__ xd,
+                                                            int n_in, const int32_t * __restrict__ rows) {
+    const int nb = n_in >> 5;
+    const int b  = (int) blockIdx.x * 32 + ((int) threadIdx.x >> 3);
+    const int t  = rows ? rows[blockIdx.y] : (int) blockIdx.y;
+    if (b >= nb) { return; }
+    const int j = (int) threadIdx.x & 7;
+    const float4 v = *reinterpret_cast<const float4 *>(x + (size_t) t * x_stride + (size_t) b * 32u + (size_t) j * 4u);
+    float mx = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    mx = fmaxf(mx, __shfl_xor(mx, 1, 32));
+    mx = fmaxf(mx, __shfl_xor(mx, 2, 32));
+    mx = fmaxf(mx, __shfl_xor(mx, 4, 32));
+    const float d  = mx / 127.0f;
+    const float id = mx > 1e-30f ? (127.0f / mx) : 0.0f;
+    int q0 = (int) rintf(v.x * id), q1 = (int) rintf(v.y * id), q2 = (int) rintf(v.z * id), q3 = (int) rintf(v.w * id);
+    q0 = min(127, max(-127, q0)); q1 = min(127, max(-127, q1));
+    q2 = min(127, max(-127, q2)); q3 = min(127, max(-127, q3));
+    const uint32_t u = ((uint32_t) (uint8_t) (int8_t) q0) | ((uint32_t) (uint8_t) (int8_t) q1 << 8) |
+                       ((uint32_t) (uint8_t) (int8_t) q2 << 16) | ((uint32_t) (uint8_t) (int8_t) q3 << 24);
+    xq[((size_t) t * nb + b) * 8u + j] = static_cast<int32_t>(u);
+    if (j == 0) { xd[(size_t) t * nb + b] = d; }
+}
 #endif
 
 __global__ void gemv_mxfp4_kernel(const uint8_t * __restrict__ W, const float * __restrict__ x,
@@ -28819,8 +28846,13 @@ class cuda_backend final : public backend {
         static const bool q8_tiled = (env_flag("MAYA_NC_Q8_TILED") == 1);
         if (q8_tiled && !ws.has_wmma && T > 8 && w.type == T_Q8_0 && w.q8_q != nullptr && (n_in % 32) == 0) {
             if (!reuse_q || ws.q8_x_src != x || ws.q8_x_T != T || ws.q8_x_nin != n_in) {
-                quant_x_q8_kernel<<<dim3((unsigned) grid_for(n_in >> 5, 8), (unsigned) T, 1u), 256, 0, st>>>(
-                    x, x_stride, ws.xq, ws.xd, n_in);
+                if ((reinterpret_cast<uintptr_t>(x) & 15u) == 0 && (x_stride % 4) == 0) {
+                    quant_x_q8_v4_kernel<<<dim3((unsigned) grid_for(n_in >> 5, 32), (unsigned) T, 1u), 256, 0, st>>>(
+                        x, x_stride, ws.xq, ws.xd, n_in, nullptr);
+                } else {
+                    quant_x_q8_kernel<<<dim3((unsigned) grid_for(n_in >> 5, 8), (unsigned) T, 1u), 256, 0, st>>>(
+                        x, x_stride, ws.xq, ws.xd, n_in);
+                }
                 ws.q8_x_src = x;
                 ws.q8_x_T   = T;
                 ws.q8_x_nin = n_in;
@@ -31946,10 +31978,12 @@ class cuda_backend final : public backend {
                     if (moe_tiled) {
                         // Only the VRAM experts' rows: the tiled down projection reads those, and the staged and CPU
                         // experts' rows are not written by the up projection above (staging quantizes its own).
+#if defined(MAYA_USE_HIP)
                         if (g_tot > 0) {
-                            quant_x_q8_indexed_kernel<<<dim3((unsigned) grid_for((int) (Fx_ >> 5), 8), (unsigned) g_tot, 1u), 256, 0, st>>>(
-                                w.exp_up, (int) Fx_, w.moe_sorted_pairs, g_tot, w.xq, w.xd, (int) Fx_);
+                            quant_x_q8_v4_kernel<<<dim3((unsigned) grid_for((int) (Fx_ >> 5), 32), (unsigned) g_tot, 1u), 256, 0, st>>>(
+                                w.exp_up, (int) Fx_, w.xq, w.xd, (int) Fx_, w.moe_sorted_pairs);
                         }
+#endif
                     } else {
                         quant_x_q8_kernel<<<dim3((unsigned) grid_for((int) (Fx_ >> 5), 8), (unsigned) n_pairs, 1u), 256, 0, st>>>(
                             w.exp_up, (int) Fx_, w.xq, w.xd, (int) Fx_);
@@ -32067,7 +32101,11 @@ class cuda_backend final : public backend {
                             d.stage_meta_d[bank] + kNuniqPos, w.lat_xq, w.lat_xd, w.exp_up);
                     }
                     NCCK(cudaGetLastError());
-                    if (n_batch_p > 0) {
+                    if (n_batch_p > 0 && stage_tiled && (Fx_ % 4) == 0) {
+                        quant_x_q8_v4_kernel<<<dim3((unsigned) grid_for((int) (Fx_ >> 5), 32), (unsigned) n_batch_p, 1u), 256, 0, st>>>(
+                            w.exp_up, (int) Fx_, w.xq, w.xd, (int) Fx_, w.moe_sorted_pairs + g_tot + base_p);
+                        NCCK(cudaGetLastError());
+                    } else if (n_batch_p > 0) {
                         quant_x_q8_indexed_kernel<<<dim3((unsigned) grid_for((int) (Fx_ >> 5), 8), (unsigned) n_batch_p, 1u), 256, 0, st>>>(
                             w.exp_up, (int) Fx_, w.moe_sorted_pairs + g_tot + base_p, n_batch_p, w.xq, w.xd, (int) Fx_);
                         NCCK(cudaGetLastError());
