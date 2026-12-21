@@ -10585,6 +10585,105 @@ __global__ void indexer_scores_batch_tiled_f16_kernel(const float * __restrict__
     }
 }
 
+// Tiled DSA indexer scores for prompts (Ih == 4, Id == 128, f16 idx_k cache), MAYA_NC_IDX_TILED=1: a 64 x 64
+// (token x key) tile per block, 4 x 4 per thread, FP32 FMAs over 32-value slices in LDS; the blocks wholly above the
+// causal diagonal return at once. Same score as indexer_scores_batch_tiled_f16_kernel (sum over heads of
+// w * max(q . k, 0)), written for the visible keys n <= pos0 + t only, as that kernel does.
+__global__ __launch_bounds__(256) void indexer_scores_tiled64_f16_kernel(const float * __restrict__ idx_q_all,
+                                                                        const float * __restrict__ idx_w_all,
+                                                                        const uint8_t * __restrict__ idx_k_cache,
+                                                                        float * __restrict__ scores_all,
+                                                                        int64_t pos0, int n_ctx_stride, int B) {
+    constexpr int BT = 64, BK = 64, IH = 4, ID = 128;
+    const int j0    = (int) blockIdx.x * BK;
+    const int t0    = (int) blockIdx.y * BT;
+    const int t_lim = min(B, t0 + BT);
+    const int64_t last_vis = pos0 + (int64_t) t_lim - 1;   // the last key the tile's last token sees
+    if ((int64_t) j0 > last_vis) { return; }
+    __shared__ float smQ[BT][33];
+    __shared__ float smK[BK][33];
+    __shared__ float smW[BT][IH];
+    const int tid = (int) threadIdx.x;
+    const int tr = tid >> 4, tc = tid & 15;
+    {
+        const int tt = tid >> 2, hh = tid & 3;
+        smW[tt][hh] = (t0 + tt < B) ? idx_w_all[(size_t) (t0 + tt) * IH + hh] : 0.0f;
+    }
+    const __half * kc = reinterpret_cast<const __half *>(idx_k_cache);
+    float tot[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) { tot[i][j] = 0.0f; }
+    }
+    const int lr = tid >> 2, lk = tid & 3;   // 64 rows x 4 slices of 8 values = 32 columns
+    for (int h = 0; h < IH; ++h) {
+        float acc[4][4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) { acc[i][j] = 0.0f; }
+        }
+        for (int kk = 0; kk < ID; kk += 32) {
+            const int gt = t0 + lr;
+            if (gt < B) {
+                const float4 * qp = reinterpret_cast<const float4 *>(idx_q_all + ((size_t) gt * IH + h) * ID + kk + lk * 8);
+                const float4 q0 = qp[0], q1 = qp[1];
+                smQ[lr][lk * 8 + 0] = q0.x; smQ[lr][lk * 8 + 1] = q0.y;
+                smQ[lr][lk * 8 + 2] = q0.z; smQ[lr][lk * 8 + 3] = q0.w;
+                smQ[lr][lk * 8 + 4] = q1.x; smQ[lr][lk * 8 + 5] = q1.y;
+                smQ[lr][lk * 8 + 6] = q1.z; smQ[lr][lk * 8 + 7] = q1.w;
+            } else {
+                #pragma unroll
+                for (int u = 0; u < 8; ++u) { smQ[lr][lk * 8 + u] = 0.0f; }
+            }
+            const int gj = j0 + lr;
+            if ((int64_t) gj <= last_vis) {
+                const uint4 kv = *reinterpret_cast<const uint4 *>(kc + (size_t) gj * ID + kk + lk * 8);
+                const __half * kh = reinterpret_cast<const __half *>(&kv);
+                #pragma unroll
+                for (int u = 0; u < 8; ++u) { smK[lr][lk * 8 + u] = __half2float(kh[u]); }
+            } else {
+                #pragma unroll
+                for (int u = 0; u < 8; ++u) { smK[lr][lk * 8 + u] = 0.0f; }
+            }
+            __syncthreads();
+            #pragma unroll 4
+            for (int d = 0; d < 32; ++d) {
+                float qv[4], kv4[4];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) { qv[i] = smQ[tr * 4 + i][d]; kv4[i] = smK[tc * 4 + i][d]; }
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) { acc[i][j] = fmaf(qv[i], kv4[j], acc[i][j]); }
+                }
+            }
+            __syncthreads();
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float wt = smW[tr * 4 + i][h];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (acc[i][j] > 0.0f) { tot[i][j] += wt * acc[i][j]; }
+            }
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int t = t0 + tr * 4 + i;
+        if (t >= B) { continue; }
+        const int64_t vis = pos0 + (int64_t) t;   // keys 0 .. pos0 + t
+        float * dst = scores_all + (size_t) t * (size_t) n_ctx_stride;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int n = j0 + tc * 4 + j;
+            if ((int64_t) n <= vis) { dst[n] = tot[i][j]; }
+        }
+    }
+}
+
 __device__ __forceinline__ short nc_f32_to_bf16_s(float v) {
     uint32_t u = __float_as_uint(v);
     u += 0x7fffu + ((u >> 16) & 1u);
@@ -33602,10 +33701,18 @@ class cuda_backend final : public backend {
                         } else
 #endif
                         {
-                            indexer_scores_batch_tiled_f16_kernel<<<
-                                dim3((unsigned) grid_for(max_vis, 8), (unsigned) grid_for(B, 8), 1u), 256, 0, st>>>(
-                                w.idx_q + (size_t) t0 * iqdim, w.idx_w + (size_t) t0 * Ih_, kv.idx_k, w.scores_idx,
-                                p0, w.idx_score_stride, B);
+                            static const bool idx_tiled64 = (env_flag("MAYA_NC_IDX_TILED") == 1);
+                            if (idx_tiled64 && B >= 16) {
+                                indexer_scores_tiled64_f16_kernel<<<
+                                    dim3((unsigned) grid_for(max_vis, 64), (unsigned) grid_for(B, 64), 1u), 256, 0, st>>>(
+                                    w.idx_q + (size_t) t0 * iqdim, w.idx_w + (size_t) t0 * Ih_, kv.idx_k, w.scores_idx,
+                                    p0, w.idx_score_stride, B);
+                            } else {
+                                indexer_scores_batch_tiled_f16_kernel<<<
+                                    dim3((unsigned) grid_for(max_vis, 8), (unsigned) grid_for(B, 8), 1u), 256, 0, st>>>(
+                                    w.idx_q + (size_t) t0 * iqdim, w.idx_w + (size_t) t0 * Ih_, kv.idx_k, w.scores_idx,
+                                    p0, w.idx_score_stride, B);
+                            }
                         }
                     } else {
                         const int idx_blocks = std::min(512, grid_for(max_vis, 8));
