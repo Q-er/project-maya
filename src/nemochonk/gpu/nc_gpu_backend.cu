@@ -31943,8 +31943,17 @@ class cuda_backend final : public backend {
                             w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq,
                             w.xq, w.xd, w.exp_up, false, st);
                     }
-                    quant_x_q8_kernel<<<dim3((unsigned) grid_for((int) (Fx_ >> 5), 8), (unsigned) n_pairs, 1u), 256, 0, st>>>(
-                        w.exp_up, (int) Fx_, w.xq, w.xd, (int) Fx_);
+                    if (moe_tiled) {
+                        // Only the VRAM experts' rows: the tiled down projection reads those, and the staged and CPU
+                        // experts' rows are not written by the up projection above (staging quantizes its own).
+                        if (g_tot > 0) {
+                            quant_x_q8_indexed_kernel<<<dim3((unsigned) grid_for((int) (Fx_ >> 5), 8), (unsigned) g_tot, 1u), 256, 0, st>>>(
+                                w.exp_up, (int) Fx_, w.moe_sorted_pairs, g_tot, w.xq, w.xd, (int) Fx_);
+                        }
+                    } else {
+                        quant_x_q8_kernel<<<dim3((unsigned) grid_for((int) (Fx_ >> 5), 8), (unsigned) n_pairs, 1u), 256, 0, st>>>(
+                            w.exp_up, (int) Fx_, w.xq, w.xd, (int) Fx_);
+                    }
                     NCCK(cudaGetLastError());
                     if (moe_tiled) {
 #if defined(MAYA_USE_HIP)
