@@ -14417,6 +14417,223 @@ __device__ __forceinline__ void nc_hip_moe_down_chunk_2r(const uint8_t * r0, con
 }
 #endif
 
+#if defined(MAYA_USE_HIP)
+struct __attribute__((packed)) nc_mt_u32x2 { uint32_t x, y; };
+#if defined(__HIP_DEVICE_COMPILE__)
+using nc_mt_gptr_u8 = const uint8_t __attribute__((address_space(1))) *;
+using nc_mt_gptr_u2 = const nc_mt_u32x2 __attribute__((address_space(1))) *;
+#else
+using nc_mt_gptr_u8 = const uint8_t *;
+using nc_mt_gptr_u2 = const nc_mt_u32x2 *;
+#endif
+// 4 MXFP4 nibbles (bits sh..sh+3 of each byte of w) as 4 int8 values of the doubled E2M1 table, as in
+// nc_hip_mxfp4_unpack_4b.
+__device__ __forceinline__ int nc_mt_mxfp4_unpack4(uint32_t w, int sh) {
+    const uint32_t nib = (w >> sh) & 0x0f0f0f0fu;
+    const uint32_t sel = nib & 0x07070707u;
+    const uint32_t pos = __builtin_amdgcn_perm(0x0c080604u, 0x03020100u, sel);
+    const uint32_t neg = __builtin_amdgcn_perm(0xf4f8fafcu, 0xfdfeff00u, sel);
+    const uint32_t sb  = (nib >> 3) & 0x01010101u;
+    const uint32_t m   = (0x80808080u - sb) ^ 0x80808080u;
+    return (int) ((pos & ~m) | (neg & m));
+}
+
+// Prompt MoE on HIP GPUs without WMMA (RDNA 2), MAYA_NC_MOE_TILED=1: the grouped MXFP4 expert projections of
+// moe_up_mxfp4_grouped_dp4a_kernel (DOWN = false: x row = token, y = clamped relu2) and
+// moe_down_slot_mxfp4_grouped_dp4a_kernel (DOWN = true: x row = pair, y = router weight * result) in 128-row x
+// 64-pair tiles, so an expert's weights are read once per 64 of its pairs instead of once per 16. Same arguments
+// and outputs; the activations are quant_x_q8_kernel's int8 blocks. blockIdx.y is a tile number: each block finds
+// the expert and first pair of its tile from exp_off (n_uniq <= 512); blocks past the last tile return. 256 threads,
+// each keeps 8 rows x 4 pairs; the K loop goes one 32-value block at a time through ping-pong LDS with XOR swizzles.
+template <bool DOWN>
+__global__ __launch_bounds__(256) void moe_mxfp4_grouped_tiled_kernel(
+        const uint8_t * __restrict__ W, const uint8_t * const * __restrict__ table, uint64_t expert_stride,
+        int n_in, int n_out, int k, const int32_t * __restrict__ uniq_eids, const int32_t * __restrict__ exp_off,
+        const int32_t * __restrict__ sorted_pairs, const int32_t * __restrict__ d_n_uniq,
+        const float * __restrict__ wts, const int8_t * __restrict__ xq, const float * __restrict__ xd,
+        float * __restrict__ y) {
+    __shared__ int32_t smW[2][8][128];
+    __shared__ float   smWd[2][128];
+    __shared__ int32_t smX[2][8][64];
+    __shared__ float   smXd[2][64];
+    __shared__ int     s_tp[513];
+    __shared__ int     s_wsum[8];
+    __shared__ int     s_pair[64];
+    __shared__ float   s_wt[64];
+    __shared__ int     s_tile[3];
+
+    const int tid = (int) threadIdx.x;
+    const int wv = tid >> 5, lane = tid & 31;
+
+    // exclusive prefix of the tiles over the experts: expert u has ceil(pairs / 64) tiles
+    const int n_u = min(*d_n_uniq, 512);
+    const int u0 = 2 * tid, u1 = 2 * tid + 1;
+    const int a0 = (u0 < n_u) ? ((exp_off[u0 + 1] - exp_off[u0] + 63) >> 6) : 0;
+    const int a1 = (u1 < n_u) ? ((exp_off[u1 + 1] - exp_off[u1] + 63) >> 6) : 0;
+    int v = a0 + a1;
+    #pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int nv = __shfl_up(v, o, 32);
+        if (lane >= o) { v += nv; }
+    }
+    if (lane == 31) { s_wsum[wv] = v; }
+    __syncthreads();
+    int wo = 0;
+    for (int i = 0; i < wv; ++i) { wo += s_wsum[i]; }
+    const int incl = v + wo;
+    s_tp[u0] = incl - (a0 + a1);
+    s_tp[u1] = incl - a1;
+    if (tid == 255) { s_tp[512] = incl; }
+    __syncthreads();
+    const int ty = (int) blockIdx.y;
+    if (ty >= s_tp[512]) { return; }
+    if (tid == 0) {
+        int lo = 0, hi = n_u - 1;
+        while (lo < hi) {
+            const int mid = (lo + hi + 1) >> 1;
+            if (s_tp[mid] <= ty) { lo = mid; } else { hi = mid - 1; }
+        }
+        const int c0 = exp_off[lo] + (ty - s_tp[lo]) * 64;
+        s_tile[0] = lo;
+        s_tile[1] = c0;
+        s_tile[2] = min(64, exp_off[lo + 1] - c0);
+    }
+    __syncthreads();
+    const int u = s_tile[0], c0 = s_tile[1], cn = s_tile[2];
+    const int32_t   eid      = uniq_eids[u];
+    const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
+    if (exp_base == nullptr) { return; }
+    if (tid < 64) {
+        const int pr = (tid < cn) ? sorted_pairs[c0 + tid] : -1;
+        s_pair[tid] = pr;
+        if (DOWN) { s_wt[tid] = (pr >= 0) ? wts[pr] : 0.0f; }
+    }
+    __syncthreads();
+
+    const int nb = n_in >> 5;
+    const int tr = (wv & 3) * 4 + (lane & 3);    // 8 consecutive rows from tr * 8
+    const int tc = (wv >> 2) * 8 + (lane >> 2);  // 4 consecutive pairs from tc * 4
+    const int lr = tid >> 1, lhalf = tid & 1;    // loader: 128 rows x 2 halves of 8 bytes
+    const int lc = tid >> 2, lk = tid & 3;       // loader: 64 pairs x 4 chunks of 8 bytes
+    const int lr_sw = lr ^ (lhalf << 2);
+    const int lc_sw = lc ^ (lk << 2);
+    const int r_blk = (int) blockIdx.x * 128;
+    const int gr = r_blk + lr;
+    const nc_mt_gptr_u8 w_row = (gr < n_out) ? (nc_mt_gptr_u8) (exp_base + (size_t) gr * (size_t) nb * 17u) : nullptr;
+    const int pr_ld = s_pair[lc];
+    const int x_src = (pr_ld >= 0) ? (DOWN ? pr_ld : pr_ld / k) : -1;
+    const int8_t * x_row  = (x_src >= 0) ? (xq + (size_t) x_src * (size_t) n_in + 8 * lk) : nullptr;
+    const float *  xd_row = (x_src >= 0) ? (xd + (size_t) x_src * (size_t) nb) : nullptr;
+
+    float acc[8][4];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) { acc[i][j] = 0.0f; }
+    }
+    nc_mt_u32x2 qq_n = {0u, 0u};
+    uint8_t     sc_n = 0;
+    int2        xv_n = make_int2(0, 0);
+    float       xd_n = 0.0f;
+    auto fetch = [&](int blk) {
+        if (w_row) {
+            const nc_mt_gptr_u8 bp = w_row + (size_t) blk * 17u;
+            qq_n = *(nc_mt_gptr_u2) (bp + 1 + 8 * lhalf);
+            if (lhalf == 0) { sc_n = bp[0]; }
+        }
+        if (x_row) {
+            xv_n = *reinterpret_cast<const int2 *>(x_row + (size_t) blk * 32u);
+            if (lk == 0) { xd_n = xd_row[blk]; }
+        }
+    };
+    auto store = [&](int buf) {
+        smW[buf][2 * lhalf + 0][lr_sw] = nc_mt_mxfp4_unpack4(qq_n.x, 0);
+        smW[buf][2 * lhalf + 1][lr_sw] = nc_mt_mxfp4_unpack4(qq_n.y, 0);
+        smW[buf][2 * lhalf + 4][lr_sw] = nc_mt_mxfp4_unpack4(qq_n.x, 4);
+        smW[buf][2 * lhalf + 5][lr_sw] = nc_mt_mxfp4_unpack4(qq_n.y, 4);
+        if (lhalf == 0) { smWd[buf][lr] = w_row ? nc_e8m0_half(sc_n) : 0.0f; }
+        smX[buf][2 * lk + 0][lc_sw] = xv_n.x;
+        smX[buf][2 * lk + 1][lc_sw] = xv_n.y;
+        if (lk == 0) { smXd[buf][lc] = xd_n; }
+    };
+    fetch(0);
+    store(0);
+    __syncthreads();
+
+    int cur = 0;
+    for (int blk = 0; blk < nb; ++blk) {
+        if (blk + 1 < nb) { fetch(blk + 1); }
+        int sacc[8][4];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) { sacc[i][j] = 0; }
+        }
+        #pragma unroll 2
+        for (int kk = 0; kk < 8; ++kk) {
+            const int wsw = ((kk >> 1) & 1) << 2;
+            const int xsw = (kk >> 1) << 2;
+            const int4 wa = *reinterpret_cast<const int4 *>(&smW[cur][kk][(tr * 8) ^ wsw]);
+            const int4 wb = *reinterpret_cast<const int4 *>(&smW[cur][kk][(tr * 8 + 4) ^ wsw]);
+            const int4 xv = *reinterpret_cast<const int4 *>(&smX[cur][kk][(tc * 4) ^ xsw]);
+            const int wrr[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                sacc[i][0] = __dp4a(wrr[i], xv.x, sacc[i][0]);
+                sacc[i][1] = __dp4a(wrr[i], xv.y, sacc[i][1]);
+                sacc[i][2] = __dp4a(wrr[i], xv.z, sacc[i][2]);
+                sacc[i][3] = __dp4a(wrr[i], xv.w, sacc[i][3]);
+            }
+        }
+        const float4 wda = *reinterpret_cast<const float4 *>(&smWd[cur][tr * 8]);
+        const float4 wdb = *reinterpret_cast<const float4 *>(&smWd[cur][tr * 8 + 4]);
+        const float4 xda = *reinterpret_cast<const float4 *>(&smXd[cur][tc * 4]);
+        const float wdv[8] = {wda.x, wda.y, wda.z, wda.w, wdb.x, wdb.y, wdb.z, wdb.w};
+        const float xdv[4] = {xda.x, xda.y, xda.z, xda.w};
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) { acc[i][j] += (wdv[i] * xdv[j]) * (float) sacc[i][j]; }
+        }
+        if (blk + 1 < nb) {
+            const int nxt = cur ^ 1;
+            store(nxt);
+            __syncthreads();
+            cur = nxt;
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int col = tc * 4 + j;
+        const int pr  = s_pair[col];
+        if (pr < 0) { continue; }
+        float * dst = y + (size_t) pr * (size_t) n_out;
+        const float wt = DOWN ? s_wt[col] : 1.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = r_blk + tr * 8 + i;
+            if (r < n_out) {
+                float o = acc[i][j];
+                if (DOWN) {
+                    o = wt * o;
+                } else {
+                    const float tv = 16.0f * tanhf(o / 16.0f);
+                    const float rv = fmaxf(tv, 0.0f);
+                    o = rv * rv;
+                }
+                dst[r] = o;
+            }
+        }
+    }
+}
+
+// Grid rows of moe_mxfp4_grouped_tiled_kernel: an upper bound of the tiles of n_u experts with n_pairs pairs.
+static inline unsigned nc_moe_tiled_grid_y(int n_pairs, int n_u) {
+    return (unsigned) std::max(1, (n_pairs + 63) / 64 + n_u);
+}
+#endif
+
 __global__ void moe_up_mxfp4_grouped_dp4a_kernel(const uint8_t * __restrict__ W,
                                                  const uint8_t * const * __restrict__ table,
                                                  uint64_t expert_stride, int n_in, int n_out, int k,
@@ -18626,6 +18843,11 @@ static int env_flag(const char * name) {
 // MXFP4 experts with the grouped dp4a kernels that already compute the VRAM experts there.
 static bool nc_dp4a_stage_on() {
     static const bool on = (env_flag("MAYA_NC_DP4A_STAGE") == 1);
+    return on;
+}
+// The prompt's grouped MXFP4 expert projections in 128 x 64 tiles (moe_mxfp4_grouped_tiled_kernel), no WMMA.
+static bool nc_moe_tiled_on() {
+    static const bool on = (env_flag("MAYA_NC_MOE_TILED") == 1);
     return on;
 }
 #endif
@@ -24304,16 +24526,33 @@ class cuda_backend final : public backend {
                                     auto run_wmma_probe = [&]() {
                                         if (probe_dp4a) {
                                             // Same launches as the staged dp4a path in the prompt's MoE (stage_enqueue_batch).
-                                            moe_up_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) Fx_, 16), (unsigned) bc, 1u), 256, 0, d.stream>>>(
-                                                d.stage_up_d[0], nullptr, pl->up_stride, (int) L_, (int) Fx_, (int) k_,
-                                                d.stage_meta_d[0], d.stage_meta_d[0] + kOffPos, d.ws.moe_sorted_pairs,
-                                                d.stage_meta_d[0] + kNuniqPos, d.ws.lat_xq, d.ws.lat_xd, d.ws.exp_up);
+                                            const bool probe_tiled = nc_moe_tiled_on() && (L_ % 32) == 0 && (Fx_ % 32) == 0;
+                                            if (probe_tiled) {
+                                                moe_mxfp4_grouped_tiled_kernel<false><<<dim3((unsigned) ((Fx_ + 127) / 128), nc_moe_tiled_grid_y(n_p, bc), 1u), 256, 0, d.stream>>>(
+                                                    d.stage_up_d[0], nullptr, pl->up_stride, (int) L_, (int) Fx_, (int) k_,
+                                                    d.stage_meta_d[0], d.stage_meta_d[0] + kOffPos, d.ws.moe_sorted_pairs,
+                                                    d.stage_meta_d[0] + kNuniqPos, nullptr, reinterpret_cast<const int8_t *>(d.ws.lat_xq),
+                                                    d.ws.lat_xd, d.ws.exp_up);
+                                            } else {
+                                                moe_up_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) Fx_, 16), (unsigned) bc, 1u), 256, 0, d.stream>>>(
+                                                    d.stage_up_d[0], nullptr, pl->up_stride, (int) L_, (int) Fx_, (int) k_,
+                                                    d.stage_meta_d[0], d.stage_meta_d[0] + kOffPos, d.ws.moe_sorted_pairs,
+                                                    d.stage_meta_d[0] + kNuniqPos, d.ws.lat_xq, d.ws.lat_xd, d.ws.exp_up);
+                                            }
                                             quant_x_q8_indexed_kernel<<<dim3((unsigned) grid_for((int) (Fx_ >> 5), 8), (unsigned) n_p, 1u), 256, 0, d.stream>>>(
                                                 d.ws.exp_up, (int) Fx_, d.ws.moe_sorted_pairs, n_p, d.ws.xq, d.ws.xd, (int) Fx_);
-                                            moe_down_slot_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) L_, 16), (unsigned) bc, 1u), 256, 0, d.stream>>>(
-                                                d.stage_dn_d[0], nullptr, pl->dn_stride, (int) Fx_, (int) L_,
-                                                d.stage_meta_d[0], d.stage_meta_d[0] + kOffPos, d.ws.moe_sorted_pairs,
-                                                d.stage_meta_d[0] + kNuniqPos, d.ws.router_wts, d.ws.xq, d.ws.xd, d.ws.buf_a);
+                                            if (probe_tiled) {
+                                                moe_mxfp4_grouped_tiled_kernel<true><<<dim3((unsigned) ((L_ + 127) / 128), nc_moe_tiled_grid_y(n_p, bc), 1u), 256, 0, d.stream>>>(
+                                                    d.stage_dn_d[0], nullptr, pl->dn_stride, (int) Fx_, (int) L_, (int) k_,
+                                                    d.stage_meta_d[0], d.stage_meta_d[0] + kOffPos, d.ws.moe_sorted_pairs,
+                                                    d.stage_meta_d[0] + kNuniqPos, d.ws.router_wts, reinterpret_cast<const int8_t *>(d.ws.xq),
+                                                    d.ws.xd, d.ws.buf_a);
+                                            } else {
+                                                moe_down_slot_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) L_, 16), (unsigned) bc, 1u), 256, 0, d.stream>>>(
+                                                    d.stage_dn_d[0], nullptr, pl->dn_stride, (int) Fx_, (int) L_,
+                                                    d.stage_meta_d[0], d.stage_meta_d[0] + kOffPos, d.ws.moe_sorted_pairs,
+                                                    d.stage_meta_d[0] + kNuniqPos, d.ws.router_wts, d.ws.xq, d.ws.xd, d.ws.buf_a);
+                                            }
                                             NCCK(cudaGetLastError());
                                             NCCK(cudaStreamSynchronize(d.stream));
                                             return;
@@ -31440,7 +31679,23 @@ class cuda_backend final : public backend {
 #else
                     const int grp_r = 16;
 #endif
-                    if (l.ffn_up_exps.type == T_MXFP4) {
+#if defined(MAYA_USE_HIP)
+                    // Prompts only: decode and MTP verify (T <= 8) keep the 16-row kernels.
+                    const bool moe_tiled = nc_moe_tiled_on() && !w.has_wmma && T > 8 && n_gpu_u <= 512 && (L_ % 32) == 0 &&
+                                           (Fx_ % 32) == 0 && l.ffn_up_exps.type == T_MXFP4 &&
+                                           l.ffn_down_exps.type == T_MXFP4;
+#else
+                    const bool moe_tiled = false;
+#endif
+                    if (moe_tiled) {
+#if defined(MAYA_USE_HIP)
+                        moe_mxfp4_grouped_tiled_kernel<false><<<dim3((unsigned) ((Fx_ + 127) / 128), nc_moe_tiled_grid_y(g_tot, n_gpu_u), 1u), 256, 0, st>>>(
+                            l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, (int) k_,
+                            w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, nullptr,
+                            reinterpret_cast<const int8_t *>(w.xq), w.xd, w.exp_up);
+                        NCCK(cudaGetLastError());
+#endif
+                    } else if (l.ffn_up_exps.type == T_MXFP4) {
                         moe_up_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) Fx_, grp_r), (unsigned) n_gpu_u, 1u), 256, 0, st>>>(
                             l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, (int) k_,
                             w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.xq, w.xd, w.exp_up);
@@ -31455,7 +31710,14 @@ class cuda_backend final : public backend {
                     quant_x_q8_kernel<<<dim3((unsigned) grid_for((int) (Fx_ >> 5), 8), (unsigned) n_pairs, 1u), 256, 0, st>>>(
                         w.exp_up, (int) Fx_, w.xq, w.xd, (int) Fx_);
                     NCCK(cudaGetLastError());
-                    if (l.ffn_down_exps.type == T_MXFP4) {
+                    if (moe_tiled) {
+#if defined(MAYA_USE_HIP)
+                        moe_mxfp4_grouped_tiled_kernel<true><<<dim3((unsigned) ((L_ + 127) / 128), nc_moe_tiled_grid_y(g_tot, n_gpu_u), 1u), 256, 0, st>>>(
+                            l.ffn_down_exps.d, l.dn_table_d, l.ffn_down_exps.expert_stride, (int) Fx_, (int) L_, (int) k_,
+                            w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.router_wts,
+                            reinterpret_cast<const int8_t *>(w.xq), w.xd, w.buf_a);
+#endif
+                    } else if (l.ffn_down_exps.type == T_MXFP4) {
                         moe_down_slot_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) L_, grp_r), (unsigned) n_gpu_u, 1u), 256, 0, st>>>(
                             l.ffn_down_exps.d, l.dn_table_d, l.ffn_down_exps.expert_stride, (int) Fx_, (int) L_,
                             w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.router_wts,
@@ -31546,20 +31808,37 @@ class cuda_backend final : public backend {
                     // MAYA_NC_DP4A_STAGE (no WMMA): the CUDA non-WMMA staging path with the HIP dp4a launch shapes
                     // (16 rows per block); MXFP4 only, see can_stage_wmma.
                     const int n_batch_p = moe_stage_off_[(size_t) (b + bc)] - base_p;
-                    moe_up_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) Fx_, 16), (unsigned) bc, 1u), 256, 0, st>>>(
-                        d.stage_up_d[bank], nullptr, l.up_stride, (int) L_, (int) Fx_, (int) k_,
-                        d.stage_meta_d[bank], d.stage_meta_d[bank] + kOffPos, w.moe_sorted_pairs + g_tot + base_p,
-                        d.stage_meta_d[bank] + kNuniqPos, w.lat_xq, w.lat_xd, w.exp_up);
+                    const bool stage_tiled = nc_moe_tiled_on() && (L_ % 32) == 0 && (Fx_ % 32) == 0;
+                    if (stage_tiled) {
+                        moe_mxfp4_grouped_tiled_kernel<false><<<dim3((unsigned) ((Fx_ + 127) / 128), nc_moe_tiled_grid_y(n_batch_p, bc), 1u), 256, 0, st>>>(
+                            d.stage_up_d[bank], nullptr, l.up_stride, (int) L_, (int) Fx_, (int) k_,
+                            d.stage_meta_d[bank], d.stage_meta_d[bank] + kOffPos, w.moe_sorted_pairs + g_tot + base_p,
+                            d.stage_meta_d[bank] + kNuniqPos, nullptr, reinterpret_cast<const int8_t *>(w.lat_xq),
+                            w.lat_xd, w.exp_up);
+                    } else {
+                        moe_up_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) Fx_, 16), (unsigned) bc, 1u), 256, 0, st>>>(
+                            d.stage_up_d[bank], nullptr, l.up_stride, (int) L_, (int) Fx_, (int) k_,
+                            d.stage_meta_d[bank], d.stage_meta_d[bank] + kOffPos, w.moe_sorted_pairs + g_tot + base_p,
+                            d.stage_meta_d[bank] + kNuniqPos, w.lat_xq, w.lat_xd, w.exp_up);
+                    }
                     NCCK(cudaGetLastError());
                     if (n_batch_p > 0) {
                         quant_x_q8_indexed_kernel<<<dim3((unsigned) grid_for((int) (Fx_ >> 5), 8), (unsigned) n_batch_p, 1u), 256, 0, st>>>(
                             w.exp_up, (int) Fx_, w.moe_sorted_pairs + g_tot + base_p, n_batch_p, w.xq, w.xd, (int) Fx_);
                         NCCK(cudaGetLastError());
                     }
-                    moe_down_slot_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) L_, 16), (unsigned) bc, 1u), 256, 0, st>>>(
-                        d.stage_dn_d[bank], nullptr, l.dn_stride, (int) Fx_, (int) L_,
-                        d.stage_meta_d[bank], d.stage_meta_d[bank] + kOffPos, w.moe_sorted_pairs + g_tot + base_p,
-                        d.stage_meta_d[bank] + kNuniqPos, w.router_wts, w.xq, w.xd, w.buf_a);
+                    if (stage_tiled) {
+                        moe_mxfp4_grouped_tiled_kernel<true><<<dim3((unsigned) ((L_ + 127) / 128), nc_moe_tiled_grid_y(n_batch_p, bc), 1u), 256, 0, st>>>(
+                            d.stage_dn_d[bank], nullptr, l.dn_stride, (int) Fx_, (int) L_, (int) k_,
+                            d.stage_meta_d[bank], d.stage_meta_d[bank] + kOffPos, w.moe_sorted_pairs + g_tot + base_p,
+                            d.stage_meta_d[bank] + kNuniqPos, w.router_wts, reinterpret_cast<const int8_t *>(w.xq), w.xd,
+                            w.buf_a);
+                    } else {
+                        moe_down_slot_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) L_, 16), (unsigned) bc, 1u), 256, 0, st>>>(
+                            d.stage_dn_d[bank], nullptr, l.dn_stride, (int) Fx_, (int) L_,
+                            d.stage_meta_d[bank], d.stage_meta_d[bank] + kOffPos, w.moe_sorted_pairs + g_tot + base_p,
+                            d.stage_meta_d[bank] + kNuniqPos, w.router_wts, w.xq, w.xd, w.buf_a);
+                    }
                 } else {
                 short * exp_up_bf16 = reinterpret_cast<short *>(w.exp_up);
                 if (l.ffn_up_exps.type == T_MXFP4) {
