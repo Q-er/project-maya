@@ -299,6 +299,94 @@ __global__ void gemm_f32_tile_kernel(const float * __restrict__ W, const float *
     }
 }
 
+#if defined(MAYA_USE_HIP)
+// Prompt reading of an FP32 matrix (the MoE router) on HIP, MAYA_NC_F32_TILED=1: 64 rows x 64 tokens per block instead
+// of gemm_f32_tile_kernel's 8 rows x 8 tokens, 4 x 4 outputs per thread, K in steps of 16 through double-buffered LDS
+// (both tiles stored k-major). Each step's 16 products are summed apart and then added, so the rounding error stays
+// near the warp tree sum of gemm_f32_tile_kernel. Needs n_in % 16 == 0 and x_stride % 4 == 0.
+template <bool RELU2>
+__global__ __launch_bounds__(256) void gemm_f32_tiled64_kernel(const float * __restrict__ W, const float * __restrict__ x,
+                                                               int x_stride, float * __restrict__ y, int y_stride,
+                                                               int n_out, int n_in, int T) {
+    __shared__ float sW[2][16][64 + 4];
+    __shared__ float sX[2][16][64 + 4];
+    const int tid = (int) threadIdx.x;
+    const int tx = tid & 15, ty = tid >> 4;      // tokens tx*4 .. +3, rows ty*4 .. +3
+    const int r_blk = (int) blockIdx.x * 64, c_blk = (int) blockIdx.y * 64;
+    const int lrow = tid >> 2, lk = (tid & 3) * 4;  // loader: 64 rows/tokens x 4 float4 along k
+    const float * w_src = (r_blk + lrow < n_out) ? W + (size_t) (r_blk + lrow) * (size_t) n_in + lk : nullptr;
+    const float * x_src = (c_blk + lrow < T) ? x + (size_t) (c_blk + lrow) * (size_t) x_stride + lk : nullptr;
+    float acc[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) { acc[i][j] = 0.0f; }
+    }
+    float4 wv = make_float4(0.f, 0.f, 0.f, 0.f), xv = make_float4(0.f, 0.f, 0.f, 0.f);
+    auto fetch = [&](int k0) {
+        if (w_src) { wv = *reinterpret_cast<const float4 *>(w_src + k0); }
+        if (x_src) { xv = *reinterpret_cast<const float4 *>(x_src + k0); }
+    };
+    auto store = [&](int b) {
+        sW[b][lk + 0][lrow] = wv.x; sW[b][lk + 1][lrow] = wv.y; sW[b][lk + 2][lrow] = wv.z; sW[b][lk + 3][lrow] = wv.w;
+        sX[b][lk + 0][lrow] = xv.x; sX[b][lk + 1][lrow] = xv.y; sX[b][lk + 2][lrow] = xv.z; sX[b][lk + 3][lrow] = xv.w;
+    };
+    fetch(0);
+    store(0);
+    __syncthreads();
+    int cur = 0;
+    for (int k0 = 0; k0 < n_in; k0 += 16) {
+        if (k0 + 16 < n_in) { fetch(k0 + 16); }
+        float part[4][4];  // two-level sum: 16 terms per tile, then the tiles, for an error close to a tree sum
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) { part[i][j] = 0.0f; }
+        }
+        #pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            const float4 a = *reinterpret_cast<const float4 *>(&sW[cur][k][ty * 4]);
+            const float4 b = *reinterpret_cast<const float4 *>(&sX[cur][k][tx * 4]);
+            const float av[4] = {a.x, a.y, a.z, a.w};
+            const float bv[4] = {b.x, b.y, b.z, b.w};
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) { part[i][j] = fmaf(av[i], bv[j], part[i][j]); }
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) { acc[i][j] += part[i][j]; }
+        }
+        if (k0 + 16 < n_in) {
+            store(cur ^ 1);
+            __syncthreads();
+            cur ^= 1;
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int t = c_blk + tx * 4 + j;
+        if (t >= T) { continue; }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int r = r_blk + ty * 4 + i;
+            if (r < n_out) {
+                float s = acc[i][j];
+                if (RELU2) {
+                    s = 16.0f * tanhf(s / 16.0f);
+                    s = fmaxf(s, 0.0f);
+                    s = s * s;
+                }
+                y[(size_t) t * y_stride + r] = s;
+            }
+        }
+    }
+}
+#endif
+
 __global__ void gemv_q8_0_kernel(const uint8_t * __restrict__ W, const float * __restrict__ x,
                                  float * __restrict__ y, int n_out, int n_in) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -28559,6 +28647,20 @@ class cuda_backend final : public backend {
                 gemm_f32_tf32_wmma_kernel<true><<<grid, 256, 0, st>>>(wf, x, x_stride, y, y_stride, n_out, n_in, T);
             } else {
                 gemm_f32_tf32_wmma_kernel<false><<<grid, 256, 0, st>>>(wf, x, x_stride, y, y_stride, n_out, n_in, T);
+            }
+            NCCK(cudaGetLastError());
+            return;
+        }
+#endif
+#if defined(MAYA_USE_HIP)
+        static const bool f32_tiled = (env_flag("MAYA_NC_F32_TILED") == 1);
+        if (f32_tiled && w.type == T_F32 && T > 8 && (n_in % 16) == 0 && (x_stride % 4) == 0) {
+            const float * wf = reinterpret_cast<const float *>(w.d);
+            const dim3 grid((unsigned) ((n_out + 63) / 64), (unsigned) ((T + 63) / 64), 1u);
+            if (relu2) {
+                gemm_f32_tiled64_kernel<true><<<grid, 256, 0, st>>>(wf, x, x_stride, y, y_stride, n_out, n_in, T);
+            } else {
+                gemm_f32_tiled64_kernel<false><<<grid, 256, 0, st>>>(wf, x, x_stride, y, y_stride, n_out, n_in, T);
             }
             NCCK(cudaGetLastError());
             return;
