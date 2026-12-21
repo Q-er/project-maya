@@ -20593,9 +20593,10 @@ class cuda_backend final : public backend {
                                        : std::min<int>(512, std::max<int>(kBatchMax, (int) opt.n_ubatch));
             if (const char * bm_env = std::getenv("MAYA_NC_BATCH_MAX")) {
                 const int bm = std::atoi(bm_env);
-                // Up to 4096 when asked for: a prompt then reads each RAM expert half as often (CPU lane and
-                // stage DMA alike); the extra workspace comes out of the VRAM expert cache (accounted below).
-                if (bm >= kBatchMax && bm <= 4096) { pre_hip_batch_max = bm; }
+                // Up to 8192 when asked for: a prompt then reads each RAM expert a half (4096) or a quarter (8192)
+                // as often (CPU lane and stage DMA alike); the extra workspace comes out of the VRAM expert cache
+                // (accounted below), which decode then misses more often.
+                if (bm >= kBatchMax && bm <= 8192) { pre_hip_batch_max = bm; }
             } else if (headroom >= (2ull << 30)) {
                 while (pre_hip_batch_max * 2 <= target_cap) {
                     const int next_b = pre_hip_batch_max * 2;
@@ -23306,7 +23307,7 @@ class cuda_backend final : public backend {
                 }
                 if (const char * bm_env = std::getenv("MAYA_NC_BATCH_MAX")) {
                     const int v = std::atoi(bm_env);
-                    if (v >= 16 && v <= 4096) { batch_max_ = v; }
+                    if (v >= 16 && v <= 8192) { batch_max_ = v; }
                 }
             }
         }
