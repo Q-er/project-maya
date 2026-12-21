@@ -28714,13 +28714,18 @@ class cuda_backend final : public backend {
 #endif
 #if defined(MAYA_USE_HIP)
         // HIP without WMMA, prompt reading: the 8-token loop below re-reads a packed Q8_0 matrix for every 8 tokens
-        // (256 passes at T = 2048). MAYA_NC_Q8_TILED=1 quantizes the activations once, as the loop does per 8 tokens,
-        // and runs the 128 x 64 tiled kernel on the same int8 products. Decode and MTP verify (T <= 8) are unchanged.
+        // (256 passes at T = 2048). MAYA_NC_Q8_TILED=1 quantizes the activations once, as the loop does per 8 tokens
+        // (and not again for the next matrix on the same input when the caller asks for reuse_q), and runs the tiled
+        // kernel on the same int8 products. Decode and MTP verify (T <= 8) are unchanged.
         static const bool q8_tiled = (env_flag("MAYA_NC_Q8_TILED") == 1);
         if (q8_tiled && !ws.has_wmma && T > 8 && w.type == T_Q8_0 && w.q8_q != nullptr && (n_in % 32) == 0) {
-            quant_x_q8_kernel<<<dim3((unsigned) grid_for(n_in >> 5, 8), (unsigned) T, 1u), 256, 0, st>>>(
-                x, x_stride, ws.xq, ws.xd, n_in);
-            ws.q8_x_src = nullptr;
+            if (!reuse_q || ws.q8_x_src != x || ws.q8_x_T != T || ws.q8_x_nin != n_in) {
+                quant_x_q8_kernel<<<dim3((unsigned) grid_for(n_in >> 5, 8), (unsigned) T, 1u), 256, 0, st>>>(
+                    x, x_stride, ws.xq, ws.xd, n_in);
+                ws.q8_x_src = x;
+                ws.q8_x_T   = T;
+                ws.q8_x_nin = n_in;
+            }
             const int8_t * xq8 = reinterpret_cast<const int8_t *>(ws.xq);
             const unsigned gx = (unsigned) ((n_out + 127) / 128);
             if (T > 64) {
