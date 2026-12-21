@@ -986,6 +986,16 @@ const gguf_tensor * gguf_model_file::tensor(const std::string & name) const {
     return it == tensor_index_.end() ? nullptr : &tensors_[it->second];
 }
 
+bool gguf_model_file::rename_tensor(const std::string & from, const std::string & to) {
+    auto it = tensor_index_.find(from);
+    if (it == tensor_index_.end() || tensor_index_.count(to) != 0) { return false; }
+    const size_t i = it->second;
+    tensor_index_.erase(it);
+    tensors_[i].name = to;
+    tensor_index_[to] = i;
+    return true;
+}
+
 bool gguf_model_file::get(const std::string & key, uint32_t & out) const {
     const gguf_kv * k = kv(key);
     if (!k) return false;

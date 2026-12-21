@@ -186,6 +186,8 @@ public:
 
     const std::vector<gguf_tensor> & tensors() const { return tensors_; }
     const gguf_tensor *              tensor(const std::string & name) const;
+    // Gives a tensor another name (for files that use another naming scheme); false if `from` is missing or `to` taken.
+    bool                             rename_tensor(const std::string & from, const std::string & to);
 
 private:
     gguf_model_file();

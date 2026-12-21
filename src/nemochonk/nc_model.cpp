@@ -391,9 +391,68 @@ bool has_mtp_probe(const gguf_model_file & f, uint32_t il) {
     return f.tensor(p + "nextn.eh_proj.weight") != nullptr || f.tensor("mtp_linear.weight") != nullptr;
 }
 
+// A "nemochonk-mtp" GGUF holds the checkpoint's MTP block as mtp.* tensors and no hyperparameters (the layout of the
+// nemochonk-mtp files made for the merbanan engine): the tensors are the checkpoint's mtp_norm_e, mtp_norm_h,
+// mtp_linear, mtp_norm and mtp_layers.0.* renamed one to one, so they get the names of an MTP-only file
+// (blk.<n_layer>.nextn.* and blk.<n_layer>.*), and the block takes the trunk's hyperparameters: a sparse-MQA layer
+// with the trunk's MoE when the file has routed experts.
+void adopt_nemochonk_mtp_layout(gguf_model_file & mf, const std::string & mpath, const hparams & hp, hparams & mhp) {
+    if (mf.tensor("mtp.eh_proj.weight") == nullptr) {
+        throw error(mpath + ": not an MTP-only file: architecture nemochonk-mtp without mtp.eh_proj.weight");
+    }
+    std::vector<std::string> names;
+    for (const gguf_tensor & t : mf.tensors()) {
+        if (!starts_with(t.name, "mtp.")) {
+            throw error(mpath + ": not an MTP-only file: tensor " + t.name + " is not an mtp.* tensor");
+        }
+        names.push_back(t.name);
+    }
+    const std::string p = "blk." + std::to_string(hp.n_layer) + ".";
+    for (const std::string & n : names) {
+        const std::string rest = n.substr(4);
+        std::string to;
+        if (rest == "norm_e.weight") {
+            to = p + "nextn.enorm.weight";
+        } else if (rest == "norm_h.weight") {
+            to = p + "nextn.hnorm.weight";
+        } else if (rest == "eh_proj.weight") {
+            to = p + "nextn.eh_proj.weight";
+        } else if (rest == "output_norm.weight") {
+            to = p + "nextn.shared_head_norm.weight";
+        } else {
+            to = p + rest;
+        }
+        if (!mf.rename_tensor(n, to)) { throw error(mpath + ": cannot map tensor " + n + " to " + to); }
+    }
+    uint32_t n_kv_sparse = 1;
+    for (uint32_t il = 0; il < hp.n_layer && il < hp.head_count_kv.size(); ++il) {
+        if (hp.head_count_kv[il] != 0) { n_kv_sparse = hp.head_count_kv[il]; break; }
+    }
+    const bool moe = mf.tensor(p + "ffn_up_exps.weight") != nullptr;
+    mhp = hp;
+    mhp.n_nextn     = 1;
+    mhp.n_layer_all = hp.n_layer + 1;
+    mhp.head_count_kv.resize(mhp.n_layer_all, 0);
+    mhp.n_ff.resize(mhp.n_layer_all, 0);
+    mhp.n_ff_exp.resize(mhp.n_layer_all, 0);
+    mhp.head_count_kv[hp.n_layer] = n_kv_sparse;
+    mhp.n_ff_exp[hp.n_layer]      = moe ? hp.n_ff_exp_value : 0u;
+    mhp.n_ff[hp.n_layer]          = 0u;
+    if (!moe) {
+        for (uint32_t il = 0; il < hp.n_layer && il < hp.n_ff.size(); ++il) {
+            if (hp.n_ff[il] != 0) { mhp.n_ff[hp.n_layer] = hp.n_ff[il]; break; }
+        }
+    }
+}
+
 std::unique_ptr<gguf_model_file> open_mtp_file(const std::string & mpath, const gguf_model_file & f,
                                                const hparams & hp, hparams & mhp) {
     std::unique_ptr<gguf_model_file> mf = gguf_model_file::open(mpath);
+    std::string march;
+    if (mf->get("general.architecture", march) && march == "nemochonk-mtp") {
+        adopt_nemochonk_mtp_layout(*mf, mpath, hp, mhp);
+        return mf;
+    }
     read_hparams(*mf, mpath, mhp);
     if (mhp.n_nextn == 0) {
         throw error(mpath + ": not an MTP-only file: it declares no MTP block (no nextn_predict_layers)");
