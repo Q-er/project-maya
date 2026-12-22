@@ -147,8 +147,8 @@ in VRAM against ~85% in the repetitive CLI prompt, which is most of the gap betw
 
 The engine's existing `MAYA_NC_MTP_MIN_K=1` (always draft at least one MTP token; the
 verify keeps the output exact) beats the timing-based policy with these switches: 12
-interleaved 400-token requests each, 51.7 vs 50.7 tok/s at temperature 0 and 48.5 vs
-47.8 tok/s at temperature 1.0 (6 each).
+interleaved 400-token requests each, 51.7 vs 50.7 tok/s at temperature 0 and 48.8 vs
+47.7 tok/s at temperature 1.0.
 
 ## Tried and not adopted
 
