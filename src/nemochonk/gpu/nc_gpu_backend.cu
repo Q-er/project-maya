@@ -228,10 +228,10 @@ __device__ __forceinline__ float nc_block_max(float v, float * red) {
 
 // ---------------------------------------------------------------- matrix-vector products
 
-__global__ void gemv_f32_kernel(const float * __restrict__ W, const float * __restrict__ x, float * __restrict__ y,
-                                int n_out, int n_in) {
+__device__ __forceinline__ void gemv_f32_body(const float * __restrict__ W, const float * __restrict__ x,
+                                              float * __restrict__ y, int n_out, int n_in, int bx) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int row  = blockIdx.x * (blockDim.x >> 5) + warp;
+    const int row  = bx * (blockDim.x >> 5) + warp;
     if (row >= n_out) { return; }
     const float * r = W + (size_t) row * (size_t) n_in;
     float acc = 0.0f;
@@ -249,6 +249,11 @@ __global__ void gemv_f32_kernel(const float * __restrict__ W, const float * __re
     }
     acc = nc_warp_sum(acc);
     if (lane == 0) { y[row] = acc; }
+}
+
+__global__ void gemv_f32_kernel(const float * __restrict__ W, const float * __restrict__ x, float * __restrict__ y,
+                                int n_out, int n_in) {
+    gemv_f32_body(W, x, y, n_out, n_in, (int) blockIdx.x);
 }
 
 template <int NT, bool RELU2 = false>
@@ -3520,10 +3525,10 @@ __device__ __forceinline__ void nc_quant_x_q8_lds(const float * __restrict__ x, 
 // Persistent 0-ULP exact Q8_0 packed DP4A GEMV/small-T GEMM with in-kernel LDS quantization,
 // 4-way K-prefetch unroll, and 128-bit non-temporal weight loads (scales from WGP count, zero quant launch).
 template <int NT, bool RELU2, bool USE_NT>
-__global__ __launch_bounds__(256)
-void gemm_q8_0_packed_lds_nt_kernel(const int4 * __restrict__ Wq, const __half * __restrict__ Wd,
-                                    const float * __restrict__ x, int x_stride,
-                                    float * __restrict__ y, int y_stride, int n_out, int n_in) {
+__device__ __forceinline__ void gemm_q8_0_packed_lds_nt_body(const int4 * __restrict__ Wq, const __half * __restrict__ Wd,
+                                                             const float * __restrict__ x, int x_stride,
+                                                             float * __restrict__ y, int y_stride, int n_out, int n_in,
+                                                             int bx, int gx) {
     __shared__ int4  sm_xq4[NT * 256];  // up to n_in = 4096 (128 blocks * 2 int4)
     __shared__ float sm_xd[NT * 128];
     nc_quant_x_q8_lds<NT>(x, x_stride, n_in, reinterpret_cast<int32_t *>(sm_xq4), sm_xd);
@@ -3532,8 +3537,8 @@ void gemm_q8_0_packed_lds_nt_kernel(const int4 * __restrict__ Wq, const __half *
     const int nb   = n_in >> 5;
     const int blk_off = lane >> 1;
     const int half_b  = lane & 1;
-    const int stride  = (int) gridDim.x * 8;
-    for (int row = (int) blockIdx.x * 8 + warp; row < n_out; row += stride) {
+    const int stride  = gx * 8;
+    for (int row = bx * 8 + warp; row < n_out; row += stride) {
         const int4 *   rq = Wq + (size_t) row * (size_t) (nb * 2);
         const __half * rd = Wd + (size_t) row * (size_t) nb;
         float acc[NT];
@@ -3613,6 +3618,33 @@ void gemm_q8_0_packed_lds_nt_kernel(const int4 * __restrict__ Wq, const __half *
         }
     }
 }
+
+template <int NT, bool RELU2, bool USE_NT>
+__global__ __launch_bounds__(256)
+void gemm_q8_0_packed_lds_nt_kernel(const int4 * __restrict__ Wq, const __half * __restrict__ Wd,
+                                    const float * __restrict__ x, int x_stride,
+                                    float * __restrict__ y, int y_stride, int n_out, int n_in) {
+    gemm_q8_0_packed_lds_nt_body<NT, RELU2, USE_NT>(Wq, Wd, x, x_stride, y, y_stride, n_out, n_in,
+                                                    (int) blockIdx.x, (int) gridDim.x);
+}
+
+#if defined(MAYA_USE_HIP)
+// MAYA_NC_ROUTER_PAIR=1: a one-token step's FP32 router GEMV and Q8_0 latent-down GEMV in one launch. Blocks
+// [0, nbf) run gemv_f32_kernel's rows, the rest gemm_q8_0_packed_lds_nt_kernel<1, false, true>'s rows over a grid
+// of nbq blocks. One wave computes each row in both, so the outputs do not depend on the grid: bit-identical.
+__global__ __launch_bounds__(256)
+void gemv_f32_q8_pair_kernel(const float * __restrict__ Wf, float * __restrict__ yf, int nf_out,
+                             const int4 * __restrict__ Wq, const __half * __restrict__ Wd,
+                             float * __restrict__ yq, int nq_out,
+                             const float * __restrict__ x, int n_in, int nbf, int nbq) {
+    if ((int) blockIdx.x < nbf) {
+        gemv_f32_body(Wf, x, yf, nf_out, n_in, (int) blockIdx.x);
+        return;
+    }
+    gemm_q8_0_packed_lds_nt_body<1, false, true>(Wq, Wd, x, n_in, yq, nq_out, nq_out, n_in,
+                                                 (int) blockIdx.x - nbf, nbq);
+}
+#endif
 
 // Persistent 0-ULP exact Q8_0 packed DP4A GEMV/small-T GEMM for n_in > 4096 (reads global xq4/xd,
 // 4-way K-prefetch unroll, 128-bit NT weight loads, WGP-scaled grid to avoid 8xWGP scheduling cliff).
@@ -31473,6 +31505,25 @@ class cuda_backend final : public backend {
             const int      yst[2]  = {(int) n_exp_, (int) L_};
             fused_rl = launch_gemm_multi(w, w.shortcut, (int) E_, (int) E_, T, mats, ys, yst, 2, st);
         }
+#if defined(MAYA_USE_HIP)
+        if (!fused_rl && T == 1) {
+            // The pair stands in for exactly the two kernels launch_gemv would pick here.
+            static const bool pair_on = (env_flag("MAYA_NC_ROUTER_PAIR") == 1) && (env_flag("MAYA_NC_Q8_LDS") != 0);
+            const DevMat & gr = l.ffn_gate_inp;
+            const DevMat & ld = l.ffn_latent_down;
+            if (pair_on && bf16_gemv_mode_ == 2 && !w.integrated && gr.type == T_F32 && ld.type == T_Q8_0 &&
+                ld.q8_q != nullptr && gr.n_in == (int64_t) E_ && ld.n_in == (int64_t) E_ && E_ <= 4096 && (E_ % 32) == 0) {
+                w.q8_x_src = nullptr;
+                const int nbf = grid_for((int) gr.n_out, 8);
+                const int nbq = std::min(grid_for((int) ld.n_out, 8), std::max(1, w.n_sm * 4));
+                gemv_f32_q8_pair_kernel<<<nbf + nbq, 256, 0, st>>>(
+                    reinterpret_cast<const float *>(gr.d), w.router_logits, (int) gr.n_out,
+                    ld.q8_q, ld.q8_d, w.ov_latent, (int) ld.n_out, w.shortcut, (int) E_, nbf, nbq);
+                NCCK(cudaGetLastError());
+                fused_rl = true;
+            }
+        }
+#endif
         if (!fused_rl) {
             launch_gemm(w, l.ffn_gate_inp, w.shortcut, (int) E_, w.router_logits, (int) n_exp_, T, false, st);
             launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.ov_latent, (int) L_, T, false, st);
