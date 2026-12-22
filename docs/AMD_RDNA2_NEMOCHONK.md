@@ -1,4 +1,4 @@
-# RX 6800 XT (gfx1030): NemoChonk prompt and hot-cache switches
+# RX 6800 XT (gfx1030): NemoChonk prompt, hot-cache and decode switches
 
 These environment switches speed up NemoChonk (Mistral 5 Nano 95B-A7B MXFP4) on a
 16 GB AMD GPU without WMMA, where most experts live in system RAM. Each switch is
@@ -15,7 +15,8 @@ export MAYA_NC_DP4A_STAGE=1 MAYA_NC_PIN_RAM=1 MAYA_NC_BATCH_MAX=4096 \
        MAYA_NC_F32_TILED=1 MAYA_NC_F32_T128=1 \
        MAYA_NC_IDX_TILED=1 MAYA_NC_IDX_T128=1 MAYA_NC_IDX_DYN=1 MAYA_NC_ATTN_DPP=1 \
        MAYA_NC_KV_PROMPT_COPY=1 MAYA_NC_WS_POOLED=1 MAYA_NC_VISION_SCRATCH=1 \
-       MAYA_NC_EXP_PROMOTE=1 MAYA_NC_PROMOTE_DMA=1 MAYA_NC_PROMOTE_ASYNC=1
+       MAYA_NC_EXP_PROMOTE=1 MAYA_NC_PROMOTE_DMA=1 MAYA_NC_PROMOTE_ASYNC=1 \
+       MAYA_NC_PCIE_KEEPALIVE=1
 ```
 
 `MAYA_NC_PIN_RAM=1` page-locks the ~36 GB RAM expert arena, which adds up to
@@ -30,7 +31,8 @@ it costs ~470 VRAM experts and 3-10% decode speed, so 4096 is the better default
 | 48K-token prompt (CLI) | | 28.0 s |
 | 98K-token prompt (CLI) | | 59.9 s |
 | 80K-token cold prompt (serve) | | 46.9 s (1706 tok/s) |
-| decode after the 16K prompt (CLI, greedy) | | ~49 tok/s |
+| decode after the 16K prompt (CLI, greedy) | | ~51 tok/s |
+| decode after a 64-token prompt (CLI, greedy) | | ~53 tok/s |
 
 Teacher-forced logits against the FP32 CPU reference (`--backend cpu --kv f32`,
 German prose, 512 scored tokens) with every switch on: KL 0.0026, top-1 97.9%,
@@ -60,9 +62,14 @@ Run-to-run differences in the CPU/GPU expert split alone are ~0.002 KL.
 | `MAYA_NC_EXP_PROMOTE` | Stock's hot cache: moves the most used RAM experts into VRAM (decode after a 16K prompt 37 -> 48 tok/s). | | |
 | `MAYA_NC_PROMOTE_DMA` | Hot-cache swaps by DMA alone, without host copies (16K prompt 11.4 -> 10.0 s). | `PIN_RAM` | same swaps |
 | `MAYA_NC_PROMOTE_ASYNC` | Prompt-time swaps run on their own stream while the next chunk computes. Each layer waits for its swaps before it next uses its experts, and decode steps wait for all of them. 16K prompt 9.88 -> 9.27 s. | `PROMOTE_DMA` | bit-identical |
+| `MAYA_NC_PCIE_KEEPALIVE` | Each decode or verify step starts one wave on a side stream that reads a host-mapped word every ~4 us, which removes the extra launch wait described below. Decode 3-5% faster: 800 tokens 15.55 -> 15.0 s, 400 tokens after 16K 8.16 -> 7.81 s. | single GPU | identical (the wave writes nothing) |
 
 `--mtp` also loads the `nemochonk-mtp` drafter files made for the merbanan engine.
-In serve, decode goes 43.8 -> 46.4 tok/s with 75-80% of drafts kept.
+In serve, decode goes 43.8 -> 46.4 tok/s with 75-80% of drafts kept. On this machine
+MTP is close to break-even against plain decode, because a verify step of 2-4 tokens
+touches more RAM experts. With `PCIE_KEEPALIVE` plain decode gets faster, the timing-based
+draft policy drafts less, and serve with `--drafting auto` stays at ~49 tok/s.
+`--drafting off` gives 50 tok/s with the switch and 48 without it.
 
 "Bit-identical" means that teacher-forced logits over a 16K- or 48K-token prompt
 match bit for bit with and without the switch. All RAM experts are staged in that
@@ -101,6 +108,12 @@ The launch gaps alone cost ~2.5 ms per token:
   looks like command-processor behaviour: `HSA_ENABLE_INTERRUPT`, `HSA_ENABLE_SDMA`,
   `GPU_MAX_HW_QUEUES` and `HIP_FORCE_DEV_KERNARG` change nothing.
 - About 224 of the ~750 gaps per token are of the long kind.
+
+The extra ~4 us goes away while some wave on the GPU keeps reading host memory every
+few microseconds (`MAYA_NC_PCIE_KEEPALIVE=1`). A wave that only sleeps or polls VRAM
+does not help. Most likely the host link or the command processor's host path drops
+into a low-power state when it has had no traffic for ~10-20 us; the ASPM policy here
+is the firmware default.
 
 A kernel launched without the AQL barrier bit (`hipExtAnyOrderLaunch`) that waits
 in its first instructions for a counter written by its producer starts 0.4 us after
