@@ -385,6 +385,93 @@ __global__ __launch_bounds__(256) void gemm_f32_tiled64_kernel(const float * __r
         }
     }
 }
+
+// MAYA_NC_F32_T128=1 (with MAYA_NC_F32_TILED=1): gemm_f32_tiled64_kernel with 128 rows x 128 tokens per block and
+// 8 x 8 outputs per thread on rows tr + 16 i and tokens tc + 16 j (LDS reads without bank conflicts, four FMAs per
+// LDS value instead of two). Same two-level sum (16 products per step, then the steps) in the same order, so the
+// outputs are bit-identical. Needs n_in % 16 == 0 and x_stride % 4 == 0.
+template <bool RELU2>
+__global__ __launch_bounds__(256) void gemm_f32_tiled128_kernel(const float * __restrict__ W, const float * __restrict__ x,
+                                                                int x_stride, float * __restrict__ y, int y_stride,
+                                                                int n_out, int n_in, int T) {
+    __shared__ float sW[2][16][128 + 4];
+    __shared__ float sX[2][16][128 + 4];
+    const int tid = (int) threadIdx.x;
+    const int tr = tid >> 4, tc = tid & 15;
+    const int r_blk = (int) blockIdx.x * 128, c_blk = (int) blockIdx.y * 128;
+    const int lrow = tid >> 1, lk = (tid & 1) * 8;   // loader: 128 rows/tokens x 2 halves of 8 along k
+    const float * w_src = (r_blk + lrow < n_out) ? W + (size_t) (r_blk + lrow) * (size_t) n_in + lk : nullptr;
+    const float * x_src = (c_blk + lrow < T) ? x + (size_t) (c_blk + lrow) * (size_t) x_stride + lk : nullptr;
+    float acc[8][8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) { acc[i][j] = 0.0f; }
+    }
+    float4 wv0 = make_float4(0.f, 0.f, 0.f, 0.f), wv1 = wv0, xv0 = wv0, xv1 = wv0;
+    auto fetch = [&](int k0) {
+        if (w_src) { wv0 = *reinterpret_cast<const float4 *>(w_src + k0); wv1 = *reinterpret_cast<const float4 *>(w_src + k0 + 4); }
+        if (x_src) { xv0 = *reinterpret_cast<const float4 *>(x_src + k0); xv1 = *reinterpret_cast<const float4 *>(x_src + k0 + 4); }
+    };
+    auto store = [&](int b) {
+        sW[b][lk + 0][lrow] = wv0.x; sW[b][lk + 1][lrow] = wv0.y; sW[b][lk + 2][lrow] = wv0.z; sW[b][lk + 3][lrow] = wv0.w;
+        sW[b][lk + 4][lrow] = wv1.x; sW[b][lk + 5][lrow] = wv1.y; sW[b][lk + 6][lrow] = wv1.z; sW[b][lk + 7][lrow] = wv1.w;
+        sX[b][lk + 0][lrow] = xv0.x; sX[b][lk + 1][lrow] = xv0.y; sX[b][lk + 2][lrow] = xv0.z; sX[b][lk + 3][lrow] = xv0.w;
+        sX[b][lk + 4][lrow] = xv1.x; sX[b][lk + 5][lrow] = xv1.y; sX[b][lk + 6][lrow] = xv1.z; sX[b][lk + 7][lrow] = xv1.w;
+    };
+    fetch(0);
+    store(0);
+    __syncthreads();
+    int cur = 0;
+    for (int k0 = 0; k0 < n_in; k0 += 16) {
+        if (k0 + 16 < n_in) { fetch(k0 + 16); }
+        float part[8][8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) { part[i][j] = 0.0f; }
+        }
+        #pragma unroll 4
+        for (int k = 0; k < 16; ++k) {
+            float av[8], bv[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) { av[i] = sW[cur][k][tr + 16 * i]; bv[i] = sX[cur][k][tc + 16 * i]; }
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) { part[i][j] = fmaf(av[i], bv[j], part[i][j]); }
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) { acc[i][j] += part[i][j]; }
+        }
+        if (k0 + 16 < n_in) {
+            store(cur ^ 1);
+            __syncthreads();
+            cur ^= 1;
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int t = c_blk + tc + 16 * j;
+        if (t >= T) { continue; }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = r_blk + tr + 16 * i;
+            if (r < n_out) {
+                float s = acc[i][j];
+                if (RELU2) {
+                    s = 16.0f * tanhf(s / 16.0f);
+                    s = fmaxf(s, 0.0f);
+                    s = s * s;
+                }
+                y[(size_t) t * y_stride + r] = s;
+            }
+        }
+    }
+}
 #endif
 
 __global__ void gemv_q8_0_kernel(const uint8_t * __restrict__ W, const float * __restrict__ x,
@@ -29409,6 +29496,18 @@ class cuda_backend final : public backend {
 #endif
 #if defined(MAYA_USE_HIP)
         static const bool f32_tiled = (env_flag("MAYA_NC_F32_TILED") == 1);
+        static const bool f32_t128  = (env_flag("MAYA_NC_F32_T128") == 1);
+        if (f32_tiled && f32_t128 && w.type == T_F32 && T >= 1024 && (n_in % 16) == 0 && (x_stride % 4) == 0) {
+            const float * wf = reinterpret_cast<const float *>(w.d);
+            const dim3 grid((unsigned) ((n_out + 127) / 128), (unsigned) ((T + 127) / 128), 1u);
+            if (relu2) {
+                gemm_f32_tiled128_kernel<true><<<grid, 256, 0, st>>>(wf, x, x_stride, y, y_stride, n_out, n_in, T);
+            } else {
+                gemm_f32_tiled128_kernel<false><<<grid, 256, 0, st>>>(wf, x, x_stride, y, y_stride, n_out, n_in, T);
+            }
+            NCCK(cudaGetLastError());
+            return;
+        }
         if (f32_tiled && w.type == T_F32 && T > 8 && (n_in % 16) == 0 && (x_stride % 4) == 0) {
             const float * wf = reinterpret_cast<const float *>(w.d);
             const dim3 grid((unsigned) ((n_out + 63) / 64), (unsigned) ((T + 63) / 64), 1u);
