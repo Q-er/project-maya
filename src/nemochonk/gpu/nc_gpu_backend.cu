@@ -19854,6 +19854,12 @@ struct LayerGpu {
     std::vector<uint64_t> exp_last_seen_h;
     std::vector<uint32_t> exp_counts_h;
     bool exp_counts_d_dirty = false;
+    // MAYA_NC_PROMOTE_ASYNC=1: the layer's last prompt-time swaps run on DevCtx::promote_st and end with promote_ev;
+    // promote_pending until a user of the layer's experts has waited for it. promote_tab_h: page-locked copy of the
+    // expert tables those swaps upload.
+    cudaEvent_t promote_ev = nullptr;
+    bool        promote_pending = false;
+    uint8_t *   promote_tab_h = nullptr;
     uint8_t * up_ram_parts[nc::kMaxNumaPools] = {};
     uint8_t * dn_ram_parts[nc::kMaxNumaPools] = {};
     int       ram_n_parts = 0;
@@ -19981,6 +19987,9 @@ struct DevCtx {
     cudaEvent_t  ev_req[2]  = {nullptr, nullptr};
     cudaEvent_t  ev_done[2] = {nullptr, nullptr};
     cudaStream_t copy_d2h_stream = nullptr;
+    cudaStream_t promote_st = nullptr;        // MAYA_NC_PROMOTE_ASYNC=1: prompt-time expert swaps
+    uint8_t *    promote_tmp_d = nullptr;     // one expert (up + down) for the evicted copy
+    size_t       promote_tmp_bytes = 0;
     cudaStream_t copy_h2d_stream = nullptr;
     cudaEvent_t  ev_pack = nullptr;
     cudaEvent_t  ev_ids = nullptr;
@@ -25868,6 +25877,24 @@ class cuda_backend final : public backend {
             const uint32_t nl = n_layer_ + (mtp_ ? 1u : 0u);
             tiers::save_expert_profile(profile_out_path_, nl, n_exp_, exp_counts_);
         }
+        for (DevCtx & d : devs_) {
+            if (d.promote_st) {
+                cudaSetDevice(d.runtime);
+                cudaStreamSynchronize(d.promote_st);
+                cudaStreamDestroy(d.promote_st);
+                d.promote_st = nullptr;
+            }
+            if (d.promote_tmp_d) { cudaSetDevice(d.runtime); cudaFree(d.promote_tmp_d); d.promote_tmp_d = nullptr; }
+        }
+        {
+            auto free_promote = [](LayerGpu & l) {
+                if (l.promote_ev) { cudaEventDestroy(l.promote_ev); l.promote_ev = nullptr; }
+                if (l.promote_tab_h) { cudaFreeHost(l.promote_tab_h); l.promote_tab_h = nullptr; }
+                l.promote_pending = false;
+            };
+            for (auto & l : layers_) { free_promote(l); }
+            free_promote(mtp_layer_);
+        }
         for (auto & kv : tp_graphs_) {
             for (int d = 0; d < tp_n_; ++d) {
                 if (kv.second.execs[d]) {
@@ -27123,6 +27150,8 @@ class cuda_backend final : public backend {
     HostRegGuard host_regs_;
     bool     any_offload_ = false;
     bool     promote_enabled_ = false;
+    bool     promote_async_now_ = false;   // MAYA_NC_PROMOTE_ASYNC=1: promote_layer runs for a prompt chunk
+    bool     promote_any_async_ = false;   // some layer may have pending async swaps
     uint64_t promote_tok_acc_ = 0;
     uint64_t promote_step_ = 0;
     size_t   promote_cursor_ = 0;
@@ -31288,6 +31317,7 @@ class cuda_backend final : public backend {
     // computes RAM/mmap experts concurrently with the entire mixer + shared expert + VRAM experts.
     void dispatch_cpu_moe_early(LayerGpu & l, Workspace & w, int T, cudaStream_t st,
                                 bool graph_seq = false, uint32_t seq_off = 0u) {
+        promote_wait(l);
         if (!iq_gpu_expert_supported(l.ffn_up_exps.type) || !iq_gpu_expert_supported(l.ffn_down_exps.type)) {
             throw error("cuda backend: unsupported routed expert type (" +
                         std::string(type_name(l.ffn_up_exps.type)) + "/" +
@@ -32022,6 +32052,7 @@ class cuda_backend final : public backend {
 
     void run_moe(LayerGpu & l, Workspace & w, int T, cudaStream_t st = 0, bool combine_add = true,
                  bool prefill_early = false) {
+        promote_wait(l);
         if (l.has_helper) {
             const int slot = exch_slot_;
             exch_slot_ ^= 1;
@@ -37777,6 +37808,7 @@ class cuda_backend final : public backend {
                           std::vector<top_nucleus> * nuc_out = nullptr,
                           int32_t nuc_top_k = 0, float nuc_top_p = 1.0f, float nuc_min_p = 0.0f) {
         if (T <= 0) { return; }
+        if (T < 16) { promote_wait_all(); }  // decode paths (layer graphs included) use the experts directly
         last_step_warmup_ = false;
         if (tp_) {
             run_tokens_batch_tp(st, tokens, embd, T, lmode, logits_out, save_vw, argmax_out, ablate,
@@ -38782,10 +38814,65 @@ class cuda_backend final : public backend {
         exp_ssd_hits_ = ssd_h;
     }
 
+    // MAYA_NC_PROMOTE_ASYNC=1: a user of a layer's experts first waits for that layer's pending prompt-time swaps.
+    void promote_wait(LayerGpu & l) {
+        if (!l.promote_pending) { return; }
+        cudaSetDevice(devs_[(size_t) l.di].runtime);
+        NCCK(cudaEventSynchronize(l.promote_ev));
+        l.promote_pending = false;
+    }
+    void promote_wait_all() {
+        if (!promote_any_async_) { return; }
+        for (auto & l : layers_) { promote_wait(l); }
+        promote_wait(mtp_layer_);
+        promote_any_async_ = false;
+    }
+    // The swap stream, the one-expert device buffer, the layer's event and its page-locked table copy.
+    bool promote_async_ready(LayerGpu & l, DevCtx & d) {
+        const size_t need = (size_t) l.up_stride + (size_t) l.dn_stride;
+        if (d.promote_st == nullptr &&
+            cudaStreamCreateWithFlags(&d.promote_st, cudaStreamNonBlocking) != cudaSuccess) {
+            cudaGetLastError();
+            d.promote_st = nullptr;
+            return false;
+        }
+        if (d.promote_tmp_bytes < need) {
+            if (d.promote_tmp_d) {
+                NCCK(cudaStreamSynchronize(d.promote_st));
+                cudaFree(d.promote_tmp_d);
+                d.promote_tmp_d = nullptr;
+                d.promote_tmp_bytes = 0;
+            }
+            if (cudaMalloc(&d.promote_tmp_d, need) != cudaSuccess) {
+                cudaGetLastError();
+                d.promote_tmp_d = nullptr;
+                return false;
+            }
+            d.promote_tmp_bytes = need;
+        }
+        if (l.promote_ev == nullptr &&
+            cudaEventCreateWithFlags(&l.promote_ev, cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            l.promote_ev = nullptr;
+            return false;
+        }
+        if (l.promote_tab_h == nullptr) {
+            const size_t tb = 2 * (size_t) n_exp_ * sizeof(const uint8_t *) + (size_t) n_exp_;
+            if (cudaHostAlloc(reinterpret_cast<void **>(&l.promote_tab_h), tb, cudaHostAllocPortable) != cudaSuccess) {
+                cudaGetLastError();
+                l.promote_tab_h = nullptr;
+                return false;
+            }
+        }
+        return true;
+    }
+
     void promote_layer(LayerGpu & l, int max_swaps) {
         if (l.ffn != ffn_kind::moe || l.n_vram_slots == 0 || l.n_vram_slots >= n_exp_ || !l.exp_counts_d) {
             return;
         }
+        promote_wait(l);
+        bool async_issued = false;
         DevCtx & d = devs_[(size_t) l.di];
         if (!d.swap_tmp_up_h || !d.swap_tmp_dn_h) { return; }
         cudaSetDevice(d.runtime);
@@ -38895,6 +38982,52 @@ class cuda_backend final : public backend {
             // RAM slot, and the evicted one goes from the bank into that slot, all in order on one stream: no host
             // memcpy through the bounce buffers, about 3x faster swaps. All streams are idle here.
             static const bool promote_dma = (env_flag("MAYA_NC_PROMOTE_DMA") == 1);
+            // MAYA_NC_PROMOTE_ASYNC=1 (prompt chunks): the same swaps, one expert at a time through a buffer of
+            // their own on a stream of their own, left running while the next chunk computes the layers before
+            // this one. The host tables change now; the device ones at the end of the swaps. Whoever uses this
+            // layer's experts next waits for promote_ev first (promote_wait).
+            static const bool promote_async = (env_flag("MAYA_NC_PROMOTE_ASYNC") == 1);
+            if (promote_async && promote_async_now_ && promote_dma && l.ram_pinned && promote_async_ready(l, d)) {
+                const cudaStream_t ps = d.promote_st;
+                uint8_t * t_up = d.promote_tmp_d;
+                uint8_t * t_dn = d.promote_tmp_d + (size_t) l.up_stride;
+                for (const SwapPair & sp : batch) {
+                    uint8_t * v_up = l.up_vram_d + (size_t) sp.vslot * l.up_stride;
+                    uint8_t * v_dn = l.dn_vram_d + (size_t) sp.vslot * l.dn_stride;
+                    NCCK(cudaMemcpyAsync(t_up, v_up, l.up_stride, cudaMemcpyDeviceToDevice, ps));
+                    NCCK(cudaMemcpyAsync(t_dn, v_dn, l.dn_stride, cudaMemcpyDeviceToDevice, ps));
+                    for (int X = 0; X < nh; ++X) {
+                        NCCK(cudaMemcpyAsync(v_up + (size_t) X * up_ps, l.up_ram_parts[X] + (size_t) sp.rslot * up_ps,
+                                             up_ps, cudaMemcpyHostToDevice, ps));
+                        NCCK(cudaMemcpyAsync(v_dn + (size_t) X * dn_ps, l.dn_ram_parts[X] + (size_t) sp.rslot * dn_ps,
+                                             dn_ps, cudaMemcpyHostToDevice, ps));
+                    }
+                    for (int X = 0; X < nh; ++X) {
+                        NCCK(cudaMemcpyAsync(l.up_ram_parts[X] + (size_t) sp.rslot * up_ps, t_up + (size_t) X * up_ps,
+                                             up_ps, cudaMemcpyDeviceToHost, ps));
+                        NCCK(cudaMemcpyAsync(l.dn_ram_parts[X] + (size_t) sp.rslot * dn_ps, t_dn + (size_t) X * dn_ps,
+                                             dn_ps, cudaMemcpyDeviceToHost, ps));
+                    }
+                    l.exp_tier[sp.out_eid] = 1u;
+                    l.backing_tier[sp.out_eid] = 1u;
+                    l.vram_slot_of[sp.out_eid] = -1;
+                    l.ram_slot_of[sp.out_eid] = sp.rslot;
+                    if ((size_t) sp.rslot < l.ram_slot_eid.size()) { l.ram_slot_eid[(size_t) sp.rslot] = sp.out_eid; }
+                    l.up_ptrs_h[sp.out_eid] = nullptr;
+                    l.dn_ptrs_h[sp.out_eid] = nullptr;
+
+                    l.exp_tier[sp.in_eid] = 0u;
+                    l.backing_tier[sp.in_eid] = 0u;
+                    l.ram_slot_of[sp.in_eid] = -1;
+                    l.vram_slot_of[sp.in_eid] = (int32_t) sp.vslot;
+                    l.vram_slot_eid[sp.vslot] = (int32_t) sp.in_eid;
+                    l.up_ptrs_h[sp.in_eid] = v_up;
+                    l.dn_ptrs_h[sp.in_eid] = v_dn;
+                }
+                swapped += (int) batch.size();
+                batch.clear();
+                async_issued = true;
+            }
             if (promote_dma && l.ram_pinned && d.stage_banks > 0 && d.stage_up_d[0] && d.stage_dn_d[0] &&
                 bcap <= DevCtx::kStageBatch) {
                 if (d.copy_stream) { NCCK(cudaStreamSynchronize(d.copy_stream)); }
@@ -39094,7 +39227,21 @@ class cuda_backend final : public backend {
             ++swapped;
         }
         }
-        if (swapped > 0) {
+        if (swapped > 0 && async_issued) {
+            const size_t tbytes = (size_t) n_exp_ * sizeof(const uint8_t *);
+            uint8_t * tab = l.promote_tab_h;
+            std::memcpy(tab, l.up_ptrs_h.data(), tbytes);
+            std::memcpy(tab + tbytes, l.dn_ptrs_h.data(), tbytes);
+            std::memcpy(tab + 2 * tbytes, l.exp_tier.data(), (size_t) n_exp_);
+            NCCK(cudaMemcpyAsync(const_cast<const uint8_t **>(l.up_table_d), tab, tbytes, cudaMemcpyHostToDevice, d.promote_st));
+            NCCK(cudaMemcpyAsync(const_cast<const uint8_t **>(l.dn_table_d), tab + tbytes, tbytes, cudaMemcpyHostToDevice,
+                                 d.promote_st));
+            NCCK(cudaMemcpyAsync(l.exp_tier_d, tab + 2 * tbytes, (size_t) n_exp_, cudaMemcpyHostToDevice, d.promote_st));
+            NCCK(cudaEventRecord(l.promote_ev, d.promote_st));
+            l.promote_pending = true;
+            promote_any_async_ = true;
+            exp_swaps_ += (uint64_t) swapped;
+        } else if (swapped > 0) {
             const size_t tbytes = (size_t) n_exp_ * sizeof(const uint8_t *);
             NCCK(cudaMemcpy(const_cast<const uint8_t **>(l.up_table_d), l.up_ptrs_h.data(), tbytes,
                             cudaMemcpyHostToDevice));
@@ -39119,8 +39266,10 @@ class cuda_backend final : public backend {
                 NCCK(cudaStreamSynchronize(0));
             }
             const int max_swaps = (T >= 128) ? std::min<int>(32, std::max<int>(16, T / 24)) : 24;
+            promote_async_now_ = true;
             for (auto & l : layers_) { promote_layer(l, max_swaps); }
             if (mtp_) { promote_layer(mtp_layer_, max_swaps); }
+            promote_async_now_ = false;
             return;
         }
         // Decode (T < 16): visit 1 hybrid MoE layer per call (step-uniform across T=1 and T>1 so
