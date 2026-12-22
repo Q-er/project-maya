@@ -139,6 +139,12 @@ More than 80 tok/s would need ~12.5 ms per token: almost every kernel at peak ba
 and nearly no gaps. A realistic way past that is drafting several tokens per weight read
 (MTP or lookup) with a higher acceptance rate, not faster single-token kernels.
 
+How far drafting is from that today: three 400-token server requests with MTP and lookup
+(`--drafting auto`) offered 113 drafts and kept 55 (MTP 31 of 53, lookup 24 of 60), so
+only ~5% of the 1200 tokens came from drafts. The server also hit 56-65% of the experts
+in VRAM against ~85% in the repetitive CLI prompt, which is most of the gap between
+~49 tok/s served and ~55 tok/s on the CLI.
+
 ## Tried and not adopted
 
 - WY matrices of the next GDP wave on a second stream: the state kernel slowed from
