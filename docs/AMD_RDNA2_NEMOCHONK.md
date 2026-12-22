@@ -62,14 +62,14 @@ Run-to-run differences in the CPU/GPU expert split alone are ~0.002 KL.
 | `MAYA_NC_EXP_PROMOTE` | Stock's hot cache: moves the most used RAM experts into VRAM (decode after a 16K prompt 37 -> 48 tok/s). | | |
 | `MAYA_NC_PROMOTE_DMA` | Hot-cache swaps by DMA alone, without host copies (16K prompt 11.4 -> 10.0 s). | `PIN_RAM` | same swaps |
 | `MAYA_NC_PROMOTE_ASYNC` | Prompt-time swaps run on their own stream while the next chunk computes. Each layer waits for its swaps before it next uses its experts, and decode steps wait for all of them. 16K prompt 9.88 -> 9.27 s. | `PROMOTE_DMA` | bit-identical |
-| `MAYA_NC_PCIE_KEEPALIVE` | Each decode or verify step starts one wave on a side stream that reads a host-mapped word every ~4 us, which removes the extra launch wait described below. Decode 3-5% faster: 800 tokens 15.55 -> 15.0 s, 400 tokens after 16K 8.16 -> 7.81 s. | single GPU | identical (the wave writes nothing) |
+| `MAYA_NC_PCIE_KEEPALIVE` | Each decode or verify step starts one wave on a side stream that reads a host-mapped word every ~4 us, which removes the extra launch wait described below. The step parks the wave when it returns, because `hipFree`, `hipHostFree` and device syncs wait for every stream. Decode 3-5% faster: 800 tokens 15.55 -> 15.0 s, 400 tokens after 16K 8.16 -> 7.81 s, serve with MTP 47.6 -> 49.6 tok/s. | single GPU | identical (the wave writes nothing) |
 
 `--mtp` also loads the `nemochonk-mtp` drafter files made for the merbanan engine.
 In serve, decode goes 43.8 -> 46.4 tok/s with 75-80% of drafts kept. On this machine
 MTP is close to break-even against plain decode, because a verify step of 2-4 tokens
-touches more RAM experts. With `PCIE_KEEPALIVE` plain decode gets faster, the timing-based
-draft policy drafts less, and serve with `--drafting auto` stays at ~49 tok/s.
-`--drafting off` gives 50 tok/s with the switch and 48 without it.
+touches more RAM experts and the drafter's own weights take ~135 VRAM expert slots.
+`PCIE_KEEPALIVE` speeds up serve with `--drafting auto` from 47.6 to 49.6 tok/s
+(two runs each), `--drafting off` from 48.0 to 50.1 tok/s.
 
 "Bit-identical" means that teacher-forced logits over a 16K- or 48K-token prompt
 match bit for bit with and without the switch. All RAM experts are staged in that

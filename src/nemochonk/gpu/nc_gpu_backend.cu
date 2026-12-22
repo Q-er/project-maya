@@ -16248,7 +16248,8 @@ __device__ __forceinline__ void nc_wait_flag(const uint32_t * flag, uint32_t seq
 // MAYA_NC_PCIE_KEEPALIVE=1: one wave on a side stream reads a host-mapped word every few microseconds while a
 // decode step runs. On gfx1030 a dependent kernel starts ~4 us later than usual after a kernel that ran longer
 // than ~15-25 us without host traffic, in a graph as in a plain stream; a periodic host read removes that.
-// The wave ends as soon as the host stores another value into the word, or after `budget` wall-clock ticks.
+// The wave ends as soon as the host stores another value into the word (the step that started it parks it when it
+// returns), or after `budget` wall-clock ticks.
 __global__ void pcie_keepalive_kernel(const uint32_t * __restrict__ word, uint32_t gen, uint64_t budget) {
     if (threadIdx.x != 0u) { return; }
     const uint64_t t0 = wall_clock64();
@@ -26185,6 +26186,7 @@ class cuda_backend final : public backend {
             // Same thread as the steps: once the device is idle nothing reads the arena until the next step,
             // which writes every part of it it reads.
             NCCK(cudaSetDevice(d.runtime));
+            pcie_keepalive_park();
             NCCK(cudaDeviceSynchronize());
             *ptr   = d.ws.arena_base;
             *bytes = d.ws.arena_bytes;
@@ -26516,6 +26518,7 @@ class cuda_backend final : public backend {
                 const int64_t nv = std::min<int64_t>(n_rows, kv_res_);
                 NCCK(cudaMemcpy(kb.k, ka.k, (size_t) nv * rb_k, cudaMemcpyDeviceToDevice));
                 NCCK(cudaMemcpy(kb.v, ka.v, (size_t) nv * rb_v, cudaMemcpyDeviceToDevice));
+                pcie_keepalive_park();
                 NCCK(cudaDeviceSynchronize());
                 std::memcpy(kb.h_k, ka.h_k, (size_t) n_rows * rb_k);
                 std::memcpy(kb.h_v, ka.h_v, (size_t) n_rows * rb_v);
@@ -28304,6 +28307,7 @@ class cuda_backend final : public backend {
         drain_mixed_helper_if_needed();
         for (size_t di = 0; di < devs_.size(); ++di) {
             cudaSetDevice(devs_[di].runtime);
+            pcie_keepalive_park();
             NCCK(cudaDeviceSynchronize());
         }
         for (auto & kv : s.kv) { convert_kv_st_f16_to_q8(kv); }
@@ -28749,6 +28753,7 @@ class cuda_backend final : public backend {
         // Synchronize devices so host-mapped streaming/indexer buffers and device buffers are coherent.
         for (size_t di = 0; di < devs_.size(); ++di) {
             cudaSetDevice(devs_[di].runtime);
+            pcie_keepalive_park();
             NCCK(cudaDeviceSynchronize());
         }
 
@@ -29005,6 +29010,7 @@ class cuda_backend final : public backend {
         // Phase 2: all bytes validated; synchronize devices before updating buffers.
         for (size_t di = 0; di < devs_.size(); ++di) {
             cudaSetDevice(devs_[di].runtime);
+            pcie_keepalive_park();
             NCCK(cudaDeviceSynchronize());
         }
         upload_gdp_bytes(st, data, gdp_offs);
@@ -30229,7 +30235,7 @@ class cuda_backend final : public backend {
     void capture_gpu_row(int di, const float * d_y, int T, cudaStream_t st = 0) {
         cudaSetDevice(devs_[(size_t) di].runtime);
         if (st != 0) { NCCK(cudaStreamSynchronize(st)); }
-        else { NCCK(cudaDeviceSynchronize()); }
+        else { pcie_keepalive_park(); NCCK(cudaDeviceSynchronize()); }
         ablate_cap_buf_.resize((size_t) E_);
         NCCK(cudaMemcpy(ablate_cap_buf_.data(), d_y + (size_t) (T - 1) * (size_t) E_,
                         (size_t) E_ * sizeof(float), cudaMemcpyDeviceToHost));
@@ -30243,7 +30249,7 @@ class cuda_backend final : public backend {
                              cudaStream_t st = 0) {
         cudaSetDevice(devs_[(size_t) di].runtime);
         if (st != 0) { NCCK(cudaStreamSynchronize(st)); }
-        else { NCCK(cudaDeviceSynchronize()); }
+        else { pcie_keepalive_park(); NCCK(cudaDeviceSynchronize()); }
         ablate_cap_streams_.resize((size_t) (S_ * E_));
         NCCK(cudaMemcpy(ablate_cap_streams_.data(), d_streams + (size_t) (T - 1) * (size_t) S_ * (size_t) E_,
                         (size_t) (S_ * E_) * sizeof(float), cudaMemcpyDeviceToHost));
@@ -37927,6 +37933,13 @@ class cuda_backend final : public backend {
         }
     }
 
+    // Ends a running keepalive wave at once, so that a device-wide sync does not wait for its 40 ms budget.
+    void pcie_keepalive_park() const {
+#if defined(MAYA_USE_HIP)
+        if (ka_state_ == 1) { __atomic_store_n(ka_word_h_, 0u, __ATOMIC_RELEASE); }
+#endif
+    }
+
 #if defined(MAYA_USE_HIP)
     // Starts this step's keepalive wave (MAYA_NC_PCIE_KEEPALIVE=1) and ends the previous step's. Single device only.
     void pcie_keepalive_kick() {
@@ -37957,7 +37970,7 @@ class cuda_backend final : public backend {
             ka_word_d_ = static_cast<uint32_t *>(dp);
             ka_stream_ = s;
             __atomic_store_n(ka_word_h_, 0u, __ATOMIC_RELEASE);
-            ka_budget_ = (uint64_t) khz * 40ull;  // a step's wave runs 40 ms at most
+            ka_budget_ = (uint64_t) khz * 40ull;  // a step's wave runs 40 ms at most (a guard; the step parks it)
             ka_state_  = 1;
             std::fprintf(stderr, "maya-nemochonk: PCIe keepalive wave on (wall clock %d kHz)\n", khz);
         }
@@ -37989,7 +38002,17 @@ class cuda_backend final : public backend {
                           int32_t nuc_top_k = 0, float nuc_top_p = 1.0f, float nuc_min_p = 0.0f) {
         if (T <= 0) { return; }
 #if defined(MAYA_USE_HIP)
-        if (T <= kVerifyWindow && !(ablate && ablate_capture_on())) { pcie_keepalive_kick(); }
+        // The wave lives only while this step runs: hipFree, hipHostFree and device syncs wait for every stream,
+        // a wave left running would hold them up to its budget. The step has its results on the host when it
+        // returns; work still in flight then only runs without the speed-up.
+        struct KaPark {
+            const cuda_backend * be = nullptr;
+            ~KaPark() { if (be) { be->pcie_keepalive_park(); } }
+        } ka_park;
+        if (T <= kVerifyWindow && !(ablate && ablate_capture_on())) {
+            pcie_keepalive_kick();
+            if (ka_state_ == 1) { ka_park.be = this; }
+        }
 #endif
         if (T < 16) { promote_wait_all(); }  // decode paths (layer graphs included) use the experts directly
         last_step_warmup_ = false;
