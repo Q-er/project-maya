@@ -145,3 +145,10 @@ wait/signal prologue and epilogue in every decode kernel.
   ~15% of the tiles qualify, bit-identical but 7% slower.
 - Decode router GEMV with the loads of several iterations issued first: bit-identical,
   -8% on a 20 us kernel.
+- The decode expert slot sum folded into the kernel that waits for the CPU experts
+  (one launch fewer per MoE layer): identical tokens, but no measurable gain.
+- A draft-only LM head over the first N token ids for MTP (the verify step keeps the
+  output exact): the ids are not ordered by frequency here (12% of a German/English
+  prompt lies above 64K, 2.6% above 128K), so it would save only ~2-3%.
+- Clocks are not the limit: during decode the GPU runs at ~2430 MHz shader, 1941 MHz
+  fabric and 1000 MHz memory clock, with the memory controllers ~96% busy.
