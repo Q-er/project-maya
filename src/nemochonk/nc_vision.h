@@ -63,6 +63,8 @@ struct vision_options {
 struct vision_hooks {
     std::function<bool()>                                           cancel;
     std::function<void(int32_t layer_done, int32_t n_layers, const char * device)> progress;
+    // Optional: VRAM the GPU encoder may use instead of allocating its own (see backend::borrow_scratch).
+    std::function<bool(int gpu_device, void ** ptr, size_t * bytes)> gpu_scratch;
 };
 
 struct vision_cancelled : std::runtime_error {

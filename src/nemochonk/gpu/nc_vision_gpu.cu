@@ -414,6 +414,8 @@ struct VisGpuArena {
     cudaStream_t          stream = nullptr;
     bool                  launched = false;
     std::vector<void *>   allocs;
+    uint8_t *             ext = nullptr;  // borrowed VRAM (vision_hooks::gpu_scratch): sub-allocated, never freed here
+    size_t                ext_cap = 0, ext_off = 0;
 
     explicit VisGpuArena(int d) : dev(d) {}
 
@@ -434,6 +436,16 @@ struct VisGpuArena {
             return false;
         }
         void * p = nullptr;
+        if (ext != nullptr) {
+            const size_t off = (ext_off + 255u) & ~(size_t) 255u;
+            if (off > ext_cap || count * sizeof(T) > ext_cap - off) {
+                err = "borrowed scratch too small";
+                return false;
+            }
+            ext_off = off + count * sizeof(T);
+            ptr = reinterpret_cast<T *>(ext + off);
+            return true;
+        }
         const cudaError_t e = cudaMalloc(&p, count * sizeof(T));
         if (e != cudaSuccess) {
             (void) cudaGetLastError();
@@ -569,6 +581,8 @@ bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, i
     });
     const int half = hd / 2;
 
+    uint8_t * borrowed_ptr = nullptr;
+    size_t    borrowed_cap = 0;
     // Decide GPU vs CPU up front from free VRAM (including the final adapter outputs d_mid/d_out)
     // so tight-VRAM cards fall back cleanly before touching GPU allocations.
     {
@@ -582,9 +596,17 @@ bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, i
             (size_t) 2u * (size_t) N_m * (size_t) n_out;
         const size_t need_bytes = f32_elems * sizeof(float) + max_w_elems * sizeof(uint16_t);
         const size_t headroom   = (size_t) 32u << 20;
+        // Borrowed scratch (17 buffers, each rounded up to 256 B) instead of new allocations, when it is big enough.
+        void * sp = nullptr;
+        size_t sb = 0;
+        if (hooks && hooks->gpu_scratch && hooks->gpu_scratch(gpu_device, &sp, &sb) && sp != nullptr &&
+            sb >= need_bytes + 17u * 256u) {
+            borrowed_ptr = static_cast<uint8_t *>(sp);
+            borrowed_cap = sb;
+        }
         size_t free_b = 0, total_b = 0;
         const cudaError_t me = cudaMemGetInfo(&free_b, &total_b);
-        if (me == cudaSuccess && total_b > 0 && free_b < need_bytes + headroom) {
+        if (borrowed_ptr == nullptr && me == cudaSuccess && total_b > 0 && free_b < need_bytes + headroom) {
             (void) cudaGetLastError();
             err = "insufficient free VRAM (" + std::to_string(free_b >> 20) + " MiB free, need " +
                   std::to_string((need_bytes + headroom + ((size_t) 1u << 20) - 1u) >> 20) + " MiB)";
@@ -596,6 +618,8 @@ bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, i
     }
 
     VisGpuArena arena(gpu_device);
+    arena.ext     = borrowed_ptr;
+    arena.ext_cap = borrowed_cap;
     ce = cudaStreamCreateWithFlags(&arena.stream, cudaStreamNonBlocking);
     if (ce != cudaSuccess) {
         (void) cudaGetLastError();

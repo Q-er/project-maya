@@ -211,6 +211,10 @@ class backend {
     // Backends that copied every weight they need out of the file mappings return false so the caller
     // can safely call model::release_file_mappings() to drop mapped pages from the working set / RSS.
     virtual bool                 needs_file_mappings() const { return true; }
+    // VRAM that is idle between steps (the prompt scratch) for a short job on the same thread, such as encoding a
+    // picture: waits until the device is idle, then gives its address and size on `device` (a runtime device id).
+    // The next step overwrites it. False when there is none.
+    virtual bool                 borrow_scratch(int /*device*/, void ** /*ptr*/, size_t * /*bytes*/) { return false; }
     // Per-GPU VRAM breakdown lines ("VRAM dev=... pci=... total=... free=... weights=... kv=... pool=...")
     // for the Monitor's "What fills the GPU" map (serve/gpu_map.py). Empty on CPU backends.
     virtual std::vector<std::string> vram_report(int64_t /*ctx*/) const { return {}; }

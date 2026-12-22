@@ -19620,6 +19620,8 @@ struct Workspace {
     float * ar_dma_sc_d1 = nullptr;
     int     idx_score_stride = 0, idx_batch_cap = 1, mqa_batch_cap = 8;
     int     idx_dyn_rows = 0;  // MAYA_NC_IDX_DYN=1: prompt rows per indexer/attention step (sel and top-k state sized for it)
+    float * arena_base = nullptr;  // the phase-pooled scratch arena (backend::borrow_scratch lends it between steps)
+    size_t  arena_bytes = 0;
     float * kv_pcopy = nullptr;  // MAYA_NC_KV_PROMPT_COPY=1: VRAM copy of the K/V rows below the streaming ring
     int64_t kv_pcopy_rows = 0;
     float * exp_up = nullptr, * router_wts = nullptr;
@@ -23946,6 +23948,8 @@ class cuda_backend final : public backend {
 #endif
 
             float * scratch   = w.take(std::max({gdp_end, sp_end, moe_end}));
+            w.arena_base      = scratch;
+            w.arena_bytes     = std::max({gdp_end, sp_end, moe_end}) * sizeof(float);
             w.kv_pcopy        = kvpc_rows > 0 ? scratch + o_kvpc : nullptr;
             w.kv_pcopy_rows   = kvpc_rows;
             w.qkv             = scratch + o_qkv;
@@ -25895,6 +25899,19 @@ class cuda_backend final : public backend {
 
     const backend_info & info() const override { return info_; }
     bool needs_file_mappings() const override { return needs_file_mappings_; }
+    bool borrow_scratch(int device, void ** ptr, size_t * bytes) override {
+        for (auto & d : devs_) {
+            if (d.runtime != device || d.ws.arena_base == nullptr || d.ws.arena_bytes == 0) { continue; }
+            // Same thread as the steps: once the device is idle nothing reads the arena until the next step,
+            // which writes every part of it it reads.
+            NCCK(cudaSetDevice(d.runtime));
+            NCCK(cudaDeviceSynchronize());
+            *ptr   = d.ws.arena_base;
+            *bytes = d.ws.arena_bytes;
+            return true;
+        }
+        return false;
+    }
     backend_memory memory() const override {
         backend_memory r = mem_;
         r.sequences = 0;

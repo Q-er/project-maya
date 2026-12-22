@@ -1707,6 +1707,15 @@ struct serve_session::impl {
         clk::time_point last_prog = t0;
         vision_hooks hooks;
         hooks.cancel = cancel_fn;
+        // MAYA_NC_VISION_SCRATCH=1: the GPU tower works in the backend's idle prompt scratch, so a picture does not
+        // need its own free VRAM (up to ~0.85 GB for the largest one) next to the expert cache.
+        static const bool vision_scratch = [] {
+            const char * v = std::getenv("MAYA_NC_VISION_SCRATCH");
+            return v != nullptr && std::string(v) == "1";
+        }();
+        if (vision_scratch) {
+            hooks.gpu_scratch = [this](int dev, void ** p, size_t * b) { return be.borrow_scratch(dev, p, b); };
+        }
         hooks.progress = [&](int32_t done, int32_t total, const char * dev) {
             wd_last.store(now_ns());
             const clk::time_point now = clk::now();
