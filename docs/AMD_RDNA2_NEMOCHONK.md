@@ -154,3 +154,8 @@ wait/signal prologue and epilogue in every decode kernel.
   prompt lies above 64K, 2.6% above 128K), so it would save only ~2-3%.
 - Clocks are not the limit: during decode the GPU runs at ~2430 MHz shader, 1941 MHz
   fabric and 1000 MHz memory clock, with the memory controllers ~96% busy.
+- The decode shared-expert down GEMV in one launch with the VRAM experts' down
+  projection (like `MAYA_NC_SHEXP_UP_PAIR`, slots moved behind the shared expert's
+  input): bit-identical, 7 us less per MoE layer in a trace, but over ten CLI runs 4
+  were ~4% slower (1 of 10 without it), so the mean got worse. Both halves are
+  bandwidth-bound and overlap little.
