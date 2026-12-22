@@ -16,7 +16,7 @@ export MAYA_NC_DP4A_STAGE=1 MAYA_NC_PIN_RAM=1 MAYA_NC_BATCH_MAX=4096 \
        MAYA_NC_IDX_TILED=1 MAYA_NC_IDX_T128=1 MAYA_NC_IDX_DYN=1 MAYA_NC_ATTN_DPP=1 \
        MAYA_NC_KV_PROMPT_COPY=1 MAYA_NC_WS_POOLED=1 MAYA_NC_VISION_SCRATCH=1 \
        MAYA_NC_EXP_PROMOTE=1 MAYA_NC_PROMOTE_DMA=1 MAYA_NC_PROMOTE_ASYNC=1 \
-       MAYA_NC_PCIE_KEEPALIVE=1
+       MAYA_NC_PCIE_KEEPALIVE=1 MAYA_NC_ROUTER_PAIR=1
 ```
 
 `MAYA_NC_PIN_RAM=1` page-locks the ~36 GB RAM expert arena, which adds up to
@@ -62,6 +62,7 @@ Run-to-run differences in the CPU/GPU expert split alone are ~0.002 KL.
 | `MAYA_NC_EXP_PROMOTE` | Stock's hot cache: moves the most used RAM experts into VRAM (decode after a 16K prompt 37 -> 48 tok/s). | | |
 | `MAYA_NC_PROMOTE_DMA` | Hot-cache swaps by DMA alone, without host copies (16K prompt 11.4 -> 10.0 s). | `PIN_RAM` | same swaps |
 | `MAYA_NC_PROMOTE_ASYNC` | Prompt-time swaps run on their own stream while the next chunk computes. Each layer waits for its swaps before it next uses its experts, and decode steps wait for all of them. 16K prompt 9.88 -> 9.27 s. | `PROMOTE_DMA` | bit-identical |
+| `MAYA_NC_ROUTER_PAIR` | A one-token MoE step runs its FP32 router GEMV and Q8_0 latent-down GEMV (same input) in one launch: 44.6 -> 32.1 us per MoE layer, decode -1.5% per token. | | bit-identical |
 | `MAYA_NC_PCIE_KEEPALIVE` | Each decode or verify step starts one wave on a side stream that reads a host-mapped word every ~4 us, which removes the extra launch wait described below. The step parks the wave when it returns, because `hipFree`, `hipHostFree` and device syncs wait for every stream. Decode 3-5% faster: 800 tokens 15.55 -> 15.0 s, 400 tokens after 16K 8.16 -> 7.81 s, serve with MTP 47.6 -> 49.6 tok/s. | single GPU | identical (the wave writes nothing) |
 
 `--mtp` also loads the `nemochonk-mtp` drafter files made for the merbanan engine.
