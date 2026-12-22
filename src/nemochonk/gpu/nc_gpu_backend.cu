@@ -20856,6 +20856,49 @@ class cuda_backend final : public backend {
                         (int64_t) (L_ / 4u) + (int64_t) (L_ / 32u) +
                         (int64_t) ((x16_max_in + 1u) / 2u) + 2);
         const uint64_t pre_per_tok_b = pre_per_tok_f * sizeof(float);
+        // MAYA_NC_WS_POOLED=1: reserve what the workspace will really take for a batch (bm - kBatchMax tokens
+        // more than the base) instead of pre_per_tok_b, which adds up every scratch buffer although the GDP,
+        // sparse-attention and MoE scratch share one phase-pooled arena (~1.6x too much on NemoChonk: ~0.5 GB
+        // of VRAM left unused at batch 4096, ~1.5 GB at 8192, that the expert cache can hold instead). Mirrors
+        // ws_bytes_for_dev for one GPU (conservative where it depends on later choices) plus room for the
+        // prefill stage banks, which come out of free VRAM after the workspace.
+        auto pooled_ws_extra_b = [&](int bm) -> uint64_t {
+            auto align64 = [](uint64_t n) -> uint64_t { return (n + 63u) & ~uint64_t(63u); };
+            auto ws_fl = [&](int b) -> uint64_t {
+                const uint64_t B   = (uint64_t) b;
+                const uint64_t ch  = (uint64_t) std::max<int64_t>(hp.gdp_channels(), 1);
+                const uint64_t kk  = (uint64_t) std::max<uint32_t>(1, k_);
+                const uint64_t qkv_fl = align64(B * qkv_sz);
+                uint64_t wy_fl = 0;
+                if (gdp_count_ > 0 && K_ == 128 && Vh_ <= 64) {
+                    const uint64_t wy_raw = align64(std::min<uint64_t>((B + kGdpWyCT - 1) / kGdpWyCT,
+                                                                        (uint64_t) std::max(gdp_wy_wave_, 128)) *
+                                                    (uint64_t) G_ * kGdpWyBlkFloats);
+                    wy_fl = wy_raw > qkv_fl ? wy_raw : 0;
+                }
+                const uint64_t gdp_fl = qkv_fl + align64(B * ch) + 3u * align64(B * (uint64_t) GdpV_) +
+                                        align64(B * (uint64_t) std::max<int64_t>(G_, 1)) +
+                                        align64(B * (uint64_t) (G_ * R_)) + wy_fl;
+                const uint64_t sp_fl = align64(B * qkv_sz) + align64(B * E_) + align64(B * (uint64_t) (Ih_ * Id_)) +
+                                       2u * align64(B * (uint64_t) Id_) + align64(B * (uint64_t) Ih_) +
+                                       align64(B * (uint64_t) D_) + align64(B * (uint64_t) Vd_) +
+                                       align64(B * (uint64_t) (H_ * Vd_));
+                const uint64_t moe_base = align64(B * buf_sz) + 2u * align64(B * (uint64_t) L_);
+                const uint64_t moe_c1 = align64(B * kk * (uint64_t) Fx_) + align64(B * (uint64_t) L_) +
+                                        align64(B * (uint64_t) std::max<uint32_t>(1, n_exp_)) + 3u * align64(B * kk);
+                const uint64_t moe_c2 = align64(B * (uint64_t) E_);
+                const uint64_t scr = std::max({gdp_fl, sp_fl, moe_base + std::max(moe_c1, moe_c2)});
+                return B * (uint64_t) (S_ + 4u + (S_ < 2u ? 1u : 0u)) * (uint64_t) E_ + B * ((x16_max_in + 1u) / 2u) +
+                       scr + B * ((uint64_t) L_ + 2u * kk) + B * (q8_max_in / 4u + q8_max_in / 32u) + B * 2u +
+                       B * ((uint64_t) L_ / 4u + (uint64_t) L_ / 32u);
+            };
+            const uint64_t up_st = row_bytes(T_MXFP4, L_) * (uint64_t) Fx_;
+            const uint64_t dn_st = row_bytes(T_MXFP4, Fx_) * (uint64_t) L_;
+            const uint64_t stage_b = 8ull * (uint64_t) DevCtx::kStageBatch * (up_st + dn_st) + (208ull << 20);
+            const uint64_t d_fl = ws_fl(bm) > ws_fl(kBatchMax) ? ws_fl(bm) - ws_fl(kBatchMax) : 0;
+            return d_fl * sizeof(float) + idx_pre_res_b + stage_b;
+        };
+        static const bool ws_pooled = (env_flag("MAYA_NC_WS_POOLED") == 1);
         if (devs_.size() == 1 && !devs_[0].integrated && !use_vram_stage_) {
             const uint64_t headroom =
                 devs_[0].budget > gpu0_fixed + total_mand_est ? (devs_[0].budget - gpu0_fixed - total_mand_est) : 0;
@@ -20882,7 +20925,10 @@ class cuda_backend final : public backend {
                 }
             }
             if (pre_hip_batch_max > kBatchMax) {
-                const uint64_t extra_b = (uint64_t) (pre_hip_batch_max - kBatchMax) * pre_per_tok_b + idx_pre_res_b;
+                const uint64_t extra_b = ws_pooled
+                    ? std::min<uint64_t>(pooled_ws_extra_b(pre_hip_batch_max),
+                                         (uint64_t) (pre_hip_batch_max - kBatchMax) * pre_per_tok_b + idx_pre_res_b)
+                    : (uint64_t) (pre_hip_batch_max - kBatchMax) * pre_per_tok_b + idx_pre_res_b;
                 if (gpu0_fixed + total_mand_est + extra_b <= devs_[0].budget) {
                     gpu0_fixed += extra_b;
                 } else {
