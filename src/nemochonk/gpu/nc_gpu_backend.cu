@@ -16244,6 +16244,20 @@ __device__ __forceinline__ void nc_wait_flag(const uint32_t * flag, uint32_t seq
     }
 }
 
+#if defined(MAYA_USE_HIP)
+// MAYA_NC_PCIE_KEEPALIVE=1: one wave on a side stream reads a host-mapped word every few microseconds while a
+// decode step runs. On gfx1030 a dependent kernel starts ~4 us later than usual after a kernel that ran longer
+// than ~15-25 us without host traffic, in a graph as in a plain stream; a periodic host read removes that.
+// The wave ends as soon as the host stores another value into the word, or after `budget` wall-clock ticks.
+__global__ void pcie_keepalive_kernel(const uint32_t * __restrict__ word, uint32_t gen, uint64_t budget) {
+    if (threadIdx.x != 0u) { return; }
+    const uint64_t t0 = wall_clock64();
+    while (nc_sys_load_u32(word) == gen && wall_clock64() - t0 < budget) {
+        __builtin_amdgcn_s_sleep(127);
+    }
+}
+#endif
+
 #if !defined(MAYA_USE_SYCL)
 __global__ void mixed_wait_flag_kernel(const uint32_t * __restrict__ flag, const uint32_t * __restrict__ d_seq) {
     if (threadIdx.x == 0u) {
@@ -25964,6 +25978,9 @@ class cuda_backend final : public backend {
             const uint32_t nl = n_layer_ + (mtp_ ? 1u : 0u);
             tiers::save_expert_profile(profile_out_path_, nl, n_exp_, exp_counts_);
         }
+#if defined(MAYA_USE_HIP)
+        pcie_keepalive_stop();
+#endif
         for (DevCtx & d : devs_) {
             if (d.promote_st) {
                 cudaSetDevice(d.runtime);
@@ -27241,6 +27258,15 @@ class cuda_backend final : public backend {
     bool     promote_any_async_ = false;   // some layer may have pending async swaps
     uint64_t promote_tok_acc_ = 0;
     uint64_t promote_step_ = 0;
+#if defined(MAYA_USE_HIP)
+    // MAYA_NC_PCIE_KEEPALIVE=1, see pcie_keepalive_kernel. ka_state_: 0 not set up yet, 1 on, -1 off.
+    int          ka_state_  = 0;
+    uint32_t     ka_gen_    = 0;
+    uint64_t     ka_budget_ = 0;
+    uint32_t *   ka_word_h_ = nullptr;
+    uint32_t *   ka_word_d_ = nullptr;
+    cudaStream_t ka_stream_ = nullptr;
+#endif
     size_t   promote_cursor_ = 0;
     uint64_t host_vram_hits_ = 0;
     uint64_t host_vram_lookups_ = 0;
@@ -37901,12 +37927,70 @@ class cuda_backend final : public backend {
         }
     }
 
+#if defined(MAYA_USE_HIP)
+    // Starts this step's keepalive wave (MAYA_NC_PCIE_KEEPALIVE=1) and ends the previous step's. Single device only.
+    void pcie_keepalive_kick() {
+        if (ka_state_ < 0) { return; }
+        if (ka_state_ == 0) {
+            ka_state_ = -1;
+            if (env_flag("MAYA_NC_PCIE_KEEPALIVE") != 1 || devs_.size() != 1 || !devs_[0].can_map_host) { return; }
+            cudaSetDevice(devs_[0].runtime);
+            int khz = 0;
+            if (hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, devs_[0].runtime) != hipSuccess || khz <= 0) {
+                (void) cudaGetLastError();
+                return;
+            }
+            void * h = nullptr;
+            if (cudaHostAlloc(&h, 64, cudaHostAllocMapped | cudaHostAllocPortable | hipHostMallocCoherent) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return;
+            }
+            void * dp = nullptr;
+            cudaStream_t s = nullptr;
+            if (cudaHostGetDevicePointer(&dp, h, 0) != cudaSuccess || dp == nullptr ||
+                cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
+                (void) cudaGetLastError();
+                cudaFreeHost(h);
+                return;
+            }
+            ka_word_h_ = static_cast<uint32_t *>(h);
+            ka_word_d_ = static_cast<uint32_t *>(dp);
+            ka_stream_ = s;
+            __atomic_store_n(ka_word_h_, 0u, __ATOMIC_RELEASE);
+            ka_budget_ = (uint64_t) khz * 40ull;  // a step's wave runs 40 ms at most
+            ka_state_  = 1;
+            std::fprintf(stderr, "maya-nemochonk: PCIe keepalive wave on (wall clock %d kHz)\n", khz);
+        }
+        uint32_t gen = ++ka_gen_;
+        if (gen == 0u) { gen = ++ka_gen_; }
+        __atomic_store_n(ka_word_h_, gen, __ATOMIC_RELEASE);
+        cudaSetDevice(devs_[0].runtime);
+        pcie_keepalive_kernel<<<1, 32, 0, ka_stream_>>>(ka_word_d_, gen, ka_budget_);
+        NCCK(cudaGetLastError());
+    }
+    void pcie_keepalive_stop() {
+        if (ka_state_ != 1) { return; }
+        ka_state_ = -1;
+        __atomic_store_n(ka_word_h_, 0u, __ATOMIC_RELEASE);
+        cudaSetDevice(devs_[0].runtime);
+        cudaStreamSynchronize(ka_stream_);
+        cudaStreamDestroy(ka_stream_);
+        cudaFreeHost(ka_word_h_);
+        ka_stream_ = nullptr;
+        ka_word_h_ = nullptr;
+        ka_word_d_ = nullptr;
+    }
+#endif
+
     void run_tokens_batch(SeqGpu & st, const int32_t * tokens, const float * embd, int T, logits_mode lmode,
                           std::vector<float> & logits_out, bool save_vw,
                           std::vector<int32_t> * argmax_out, bool ablate = false,
                           std::vector<top_nucleus> * nuc_out = nullptr,
                           int32_t nuc_top_k = 0, float nuc_top_p = 1.0f, float nuc_min_p = 0.0f) {
         if (T <= 0) { return; }
+#if defined(MAYA_USE_HIP)
+        if (T <= kVerifyWindow && !(ablate && ablate_capture_on())) { pcie_keepalive_kick(); }
+#endif
         if (T < 16) { promote_wait_all(); }  // decode paths (layer graphs included) use the experts directly
         last_step_warmup_ = false;
         if (tp_) {
