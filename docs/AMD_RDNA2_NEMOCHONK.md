@@ -123,6 +123,22 @@ the producer ends. Stream capture drops that flag, though, so within a graph the
 gap stays. Using it for decode would mean eager (non-graph) launches plus a
 wait/signal prologue and epilogue in every decode kernel.
 
+## Decode roofline
+
+One decode token reads ~5.5 GB of weights: 3.74 GB of non-expert layers, the 0.86 GB
+Q8_0 LM head and ~0.94 GB for ten of 512 MXFP4 experts in each MoE layer. At the
+RX 6800 XT's 512 GB/s that caps plain decode at ~90 tok/s, even with every weight in
+VRAM and every kernel at full bandwidth.
+
+A kernel trace of one token with all switches shows ~15.5 ms of GPU work and ~2.6 ms of
+launch gaps (641 kernels, ~4 us each), i.e. ~18.2 ms per token or ~55 tok/s. The LM head
+alone takes 1.7 ms at ~500 GB/s. The other GEMVs average ~70% of peak. Each further
+horizontal fusion saves one gap (~4 us) per layer.
+
+More than 80 tok/s would need ~12.5 ms per token: almost every kernel at peak bandwidth
+and nearly no gaps. A realistic way past that is drafting several tokens per weight read
+(MTP or lookup) with a higher acceptance rate, not faster single-token kernels.
+
 ## Tried and not adopted
 
 - WY matrices of the next GDP wave on a second stream: the state kernel slowed from
