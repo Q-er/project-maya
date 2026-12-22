@@ -82,14 +82,31 @@ about 8.3 s of GPU kernels in 9.2 s.
 | router, indexer, norms, quantization | ~1 s |
 
 The CPU expert lane (about 12 us per expert-token pair) runs alongside, and the
-stage solver balances it against the GPU. The stage DMA keeps PCIe about 20% busy,
-and most of the remaining GPU idle time is waiting for it. The GPU is the limit,
-so faster GPU kernels move more experts off the CPU.
+stage solver balances it against the GPU. The stage DMA (~114 experts per layer and
+4096 tokens) runs while the GPU still works on the mixer, so it keeps PCIe only about
+20% busy. The GPU is the limit, so faster GPU kernels move more experts off the CPU.
+Every kernel above runs at a plateau: dense Q8_0 at ~35 TOPS for every shape,
+MXFP4 experts at ~30 TOPS. With dp4a and per-block scales, roughly 60 TOPS is the ceiling.
 
-Decode takes ~20 ms per token: ~15.5 ms of GPU kernels (about 750 launches,
-~4 us between dependent launches, the LM head alone 1.7 ms) and only
-~0.2 ms waiting for the CPU experts. It is bound by GPU memory bandwidth and
-launch count, not by the CPU lane.
+Decode takes ~20 ms per token: ~15.5 ms of GPU kernels, about 750 launches in one
+graph per token, the LM head alone 1.7 ms. Only ~0.2 ms goes to waiting for the
+CPU experts, and the hot-cache swaps take 0.1-0.3 ms. Decode is bound by GPU
+memory bandwidth and by the launch count, not by the CPU lane.
+
+The launch gaps alone cost ~2.5 ms per token:
+
+- A dependent kernel starts ~2.2 us after the previous one ends inside a graph.
+- That becomes ~6.3 us when the previous kernel ran longer than ~15-25 us, whatever
+  it did (memory-bound or a pure spin), in a graph and in a plain stream alike. It
+  looks like command-processor behaviour: `HSA_ENABLE_INTERRUPT`, `HSA_ENABLE_SDMA`,
+  `GPU_MAX_HW_QUEUES` and `HIP_FORCE_DEV_KERNARG` change nothing.
+- About 224 of the ~750 gaps per token are of the long kind.
+
+A kernel launched without the AQL barrier bit (`hipExtAnyOrderLaunch`) that waits
+in its first instructions for a counter written by its producer starts 0.4 us after
+the producer ends. Stream capture drops that flag, though, so within a graph the
+gap stays. Using it for decode would mean eager (non-graph) launches plus a
+wait/signal prologue and epilogue in every decode kernel.
 
 ## Tried and not adopted
 
@@ -104,3 +121,14 @@ launch count, not by the CPU lane.
   slower or unchanged.
 - Row prefetch in the decode GEMV; register prefetch in the GDP state kernel (it is
   LDS-bound): unchanged or slower.
+- 16 instead of 8 stage banks (a 128-expert ring): bit-identical, the same prompt time
+  (median 9.21 vs 9.17 s), 64 fewer VRAM experts. The DMA is already hidden.
+- Decode-time hot-cache swaps in the background: they cost only 0.1-0.3 ms per token
+  without a profiler (rocprofv3 inflates them to ~2 ms).
+- Decode MXFP4 expert GEMVs with the weight rows first copied to LDS by aligned loads,
+  or with 32-128 rows per block: bit-identical, 0-20% slower. They read ~290 GB/s; the
+  17-byte blocks would need another weight layout.
+- Expert tiles that let half-filled 64-pair tiles skip half their products: only
+  ~15% of the tiles qualify, bit-identical but 7% slower.
+- Decode router GEMV with the loads of several iterations issued first: bit-identical,
+  -8% on a 20 us kernel.
