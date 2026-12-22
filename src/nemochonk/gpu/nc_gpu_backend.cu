@@ -10850,6 +10850,109 @@ __global__ __launch_bounds__(256) void indexer_scores_tiled64_f16_kernel(const f
     }
 }
 
+// MAYA_NC_IDX_T128=1: 128 x 128 (token x key) tile per block, 8 x 8 per thread on rows tr + 16 i and columns
+// tc + 16 j (conflict-free LDS reads, 4 FMAs per LDS value instead of 2). Same FMA order per score as
+// indexer_scores_tiled64_f16_kernel, so the scores are bit-identical.
+__global__ __launch_bounds__(256) void indexer_scores_tiled128_f16_kernel(const float * __restrict__ idx_q_all,
+                                                                         const float * __restrict__ idx_w_all,
+                                                                         const uint8_t * __restrict__ idx_k_cache,
+                                                                         float * __restrict__ scores_all,
+                                                                         int64_t pos0, int n_ctx_stride, int B) {
+    constexpr int BT = 128, BK = 128, IH = 4, ID = 128;
+    const int j0    = (int) blockIdx.x * BK;
+    const int t0    = (int) blockIdx.y * BT;
+    const int t_lim = min(B, t0 + BT);
+    const int64_t last_vis = pos0 + (int64_t) t_lim - 1;
+    if ((int64_t) j0 > last_vis) { return; }
+    __shared__ float smQ[BT][33];
+    __shared__ float smK[BK][33];
+    __shared__ float smW[BT][IH];
+    const int tid = (int) threadIdx.x;
+    const int tr = tid >> 4, tc = tid & 15;
+    for (int e = tid; e < BT * IH; e += 256) {
+        const int tt = e >> 2, hh = e & 3;
+        smW[tt][hh] = (t0 + tt < B) ? idx_w_all[(size_t) (t0 + tt) * IH + hh] : 0.0f;
+    }
+    const __half * kc = reinterpret_cast<const __half *>(idx_k_cache);
+    float tot[8][8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) { tot[i][j] = 0.0f; }
+    }
+    const int lr = tid >> 1, lk = tid & 1;   // 128 rows x 2 halves of 16 values = 32 columns
+    for (int h = 0; h < IH; ++h) {
+        float acc[8][8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) { acc[i][j] = 0.0f; }
+        }
+        for (int kk = 0; kk < ID; kk += 32) {
+            const int gt = t0 + lr;
+            if (gt < B) {
+                const float4 * qp = reinterpret_cast<const float4 *>(idx_q_all + ((size_t) gt * IH + h) * ID + kk + lk * 16);
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const float4 q4 = qp[u];
+                    smQ[lr][lk * 16 + u * 4 + 0] = q4.x; smQ[lr][lk * 16 + u * 4 + 1] = q4.y;
+                    smQ[lr][lk * 16 + u * 4 + 2] = q4.z; smQ[lr][lk * 16 + u * 4 + 3] = q4.w;
+                }
+            } else {
+                #pragma unroll
+                for (int u = 0; u < 16; ++u) { smQ[lr][lk * 16 + u] = 0.0f; }
+            }
+            const int gj = j0 + lr;
+            if ((int64_t) gj <= last_vis) {
+                const uint4 * kp = reinterpret_cast<const uint4 *>(kc + (size_t) gj * ID + kk + lk * 16);
+                #pragma unroll
+                for (int u = 0; u < 2; ++u) {
+                    const uint4 kv = kp[u];
+                    const __half * kh = reinterpret_cast<const __half *>(&kv);
+                    #pragma unroll
+                    for (int v = 0; v < 8; ++v) { smK[lr][lk * 16 + u * 8 + v] = __half2float(kh[v]); }
+                }
+            } else {
+                #pragma unroll
+                for (int u = 0; u < 16; ++u) { smK[lr][lk * 16 + u] = 0.0f; }
+            }
+            __syncthreads();
+            #pragma unroll 2
+            for (int d = 0; d < 32; ++d) {
+                float qv[8], kv8[8];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) { qv[i] = smQ[tr + 16 * i][d]; kv8[i] = smK[tc + 16 * i][d]; }
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) { acc[i][j] = fmaf(qv[i], kv8[j], acc[i][j]); }
+                }
+            }
+            __syncthreads();
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float wt = smW[tr + 16 * i][h];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if (acc[i][j] > 0.0f) { tot[i][j] += wt * acc[i][j]; }
+            }
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int t = t0 + tr + 16 * i;
+        if (t >= B) { continue; }
+        const int64_t vis = pos0 + (int64_t) t;
+        float * dst = scores_all + (size_t) t * (size_t) n_ctx_stride;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int n = j0 + tc + 16 * j;
+            if ((int64_t) n <= vis) { dst[n] = tot[i][j]; }
+        }
+    }
+}
+
 __device__ __forceinline__ short nc_f32_to_bf16_s(float v) {
     uint32_t u = __float_as_uint(v);
     u += 0x7fffu + ((u >> 16) & 1u);
@@ -34328,7 +34431,13 @@ class cuda_backend final : public backend {
 #endif
                         {
                             static const bool idx_tiled64 = (env_flag("MAYA_NC_IDX_TILED") == 1);
-                            if (idx_tiled64 && B >= 16) {
+                            static const bool idx_t128 = (env_flag("MAYA_NC_IDX_T128") == 1);
+                            if (idx_tiled64 && idx_t128 && B >= 128) {
+                                indexer_scores_tiled128_f16_kernel<<<
+                                    dim3((unsigned) grid_for(max_vis, 128), (unsigned) grid_for(B, 128), 1u), 256, 0, st>>>(
+                                    w.idx_q + (size_t) t0 * iqdim, w.idx_w + (size_t) t0 * Ih_, kv.idx_k, w.scores_idx,
+                                    p0, sc_stride, B);
+                            } else if (idx_tiled64 && B >= 16) {
                                 indexer_scores_tiled64_f16_kernel<<<
                                     dim3((unsigned) grid_for(max_vis, 64), (unsigned) grid_for(B, 64), 1u), 256, 0, st>>>(
                                     w.idx_q + (size_t) t0 * iqdim, w.idx_w + (size_t) t0 * Ih_, kv.idx_k, w.scores_idx,
