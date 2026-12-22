@@ -118,6 +118,10 @@ struct serve_options {
                                                  // keep's still is, with backend::state_io)
     uint64_t             keep_bytes     = UINT64_MAX;  // the RAM they may hold together
     int64_t              keep_min       = 1024;  // the shortest conversation set aside (tokens)
+    bool                 keep_shared_copy = false;  // a kept conversation a prompt only shares a start with is
+                                                   // taken back as a copy (MAYA_NC_SLOT_SHARED_COPY)
+    bool                 keep_steered   = false;  // steered conversations are set aside too, in RAM only
+                                                 // (MAYA_NC_SLOT_STEERED)
     std::string          keep_file;              // where they are written at the end and read at the start ("": none)
     std::string          keep_key;               // the identity that file must carry (engine, model, settings)
     uint64_t             keep_file_bytes = UINT64_MAX;  // the most that file may hold

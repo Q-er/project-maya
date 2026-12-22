@@ -150,6 +150,34 @@ verify keeps the output exact) beats the timing-based policy with these switches
 interleaved 400-token requests each, 51.7 vs 50.7 tok/s at temperature 0 and 48.8 vs
 47.7 tok/s at temperature 1.0.
 
+## Session parking with several clients
+
+With one server and several agents, each switch to another conversation used to read
+its whole prompt again. Stock's `MAYA_NC_SLOT_KEEP=1` parks the conversations that are
+not live (KV cache, GDP state and restore points) in RAM and takes them back when their
+next turn comes. Two serve-side switches make it work for that case; neither depends on
+the GPU:
+
+| Switch | What it does | Needs |
+|---|---|---|
+| `MAYA_NC_SLOT_STEERED` | Steered conversations (a control vector or another steering setting on) are parked too. Stock never parks them. They stay in RAM only and are never written to the slot file, which does not record the setting; a change of the setting already gives every parked conversation up. | `SLOT_KEEP` |
+| `MAYA_NC_SLOT_SHARED_COPY` | A parked conversation that a new prompt shares only a start with (e.g. the same system prompt), and would cut by `MAYA_NC_SLOT_MIN` tokens or more, is taken back as a copy and stays parked. Stock takes it back as a move, so the new conversation overwrites it and its next turn reads from 0. | `SLOT_KEEP` |
+
+Four interleaved chat conversations of 16K-51K tokens (same system prompt), three
+rounds of greedy 48-token answers, every request steered, `MAYA_NC_SLOT_CAP=4`:
+
+| | follow-up turn | 12 requests |
+|---|---|---|
+| `SLOT_KEEP=1` alone | 12-36 s (prompt read again) | 320 s |
+| + `SLOT_STEERED=1` | 1.9-2.3 s, but one conversation was overwritten (24.7 s) | 146 s |
+| + `SLOT_SHARED_COPY=1` | 1.6-2.1 s | 123 s |
+
+Parking and taking back a conversation costs ~0.7-1.0 s at 35K-51K tokens. A parked
+conversation holds 0.42-0.83 GiB at 16K-51K tokens (KV rows and 8 restore points), so
+`MAYA_NC_SLOT_MIB` should leave room in RAM next to the pinned expert arena. The
+answers match unparked runs as closely as two unparked runs match each other (the
+hot-cache CPU/GPU split varies between runs).
+
 ## Tried and not adopted
 
 - WY matrices of the next GDP wave on a second stream: the state kernel slowed from

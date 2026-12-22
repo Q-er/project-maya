@@ -416,8 +416,8 @@ struct convo::impl {
     // Sets the live conversation aside as bytes. move: the live sequence is emptied (its points freed); else a copy
     // is kept and the live one goes on as it is.
     void set_aside(bool move) {
-        if (live.empty() || seq < 0 || steer_key != 0) {  // (a steered conversation is not set aside)
-            return;
+        if (live.empty() || seq < 0 || (steer_key != 0 && !o.keep_steered)) {  // (a steered conversation: only
+            return;                                                          //  with keep_steered, in RAM)
         }
         kept_conv c;
         try {
@@ -454,9 +454,10 @@ struct convo::impl {
         }
     }
 
-    // The live sequence becomes c (taken out of the list by the caller). Throws after cleaning up: the live
+    // The live sequence becomes c (taken out of the list by the caller, or a copy of a kept one that stays kept:
+    // copy, said in the log). Throws after cleaning up: the live
     // sequence is then empty.
-    void take_back(kept_conv c) {
+    void take_back(kept_conv c, bool copy = false) {
         free_all_points();
         try {
             be.seq_read(get_seq(), c.state.data(), c.state.size());
@@ -484,8 +485,8 @@ struct convo::impl {
             throw;
         }
         pinned = false;
-        say(fmt("maya-nemochonk: slots: took back a conversation of %zu tokens (%zu restore points)", live.size(),
-                pts.size()));
+        say(fmt("maya-nemochonk: slots: took back a conversation of %zu tokens (%zu restore points%s)", live.size(),
+                pts.size(), copy ? ", a copy: it stays kept" : ""));
     }
 
     // --- the prompt path ---------------------------------------------------------------------------------------
@@ -520,9 +521,18 @@ struct convo::impl {
         }
         const bool keep_on = io && (o.keep_max > 0 || pinned);
         if (best != SIZE_MAX) {
-            kept_conv c = std::move(kept[best]);
-            kept_b -= std::min(kept_b, c.bytes());
-            kept.erase(kept.begin() + (ptrdiff_t) best);
+            // a kept conversation this prompt cuts by keep_min inputs or more (it shares only a start with it, as
+            // conversations that share a system prompt do) is taken back as a copy with keep_shared_copy: it stays
+            // kept for its own next turn instead of being overwritten by this one
+            const bool copy = o.keep_shared_copy && (int64_t) kept[best].hist.size() - r_best >= o.keep_min;
+            kept_conv  c;
+            if (copy) {
+                c = kept[best];
+            } else {
+                c = std::move(kept[best]);
+                kept_b -= std::min(kept_b, c.bytes());
+                kept.erase(kept.begin() + (ptrdiff_t) best);
+            }
             if (keep_on && ((int64_t) live.size() >= o.keep_min || pinned)) {
                 set_aside(true);
             } else {
@@ -533,7 +543,7 @@ struct convo::impl {
                 pinned = false;
             }
             try {
-                take_back(std::move(c));
+                take_back(std::move(c), copy);
             } catch (const std::exception & e) {
                 say(std::string("maya-nemochonk: slots: a kept conversation was refused (read from 0): ") + e.what());
             }

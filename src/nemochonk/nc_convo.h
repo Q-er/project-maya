@@ -17,7 +17,11 @@
 //   one, the live one is set aside (as bytes: seq_write + rp_write of its points) and the other taken back (seq_read +
 //   rp_read). A live conversation that a prompt would cut by keep_min tokens or more is set aside too (a copy). At
 //   most keep_max are set aside, holding at most keep_bytes, the least recently used given up first. PAUSE keep pins
-//   the live conversation: set aside, it is given up last, until a prompt takes it back.
+//   the live conversation: set aside, it is given up last, until a prompt takes it back. A steered conversation
+//   (a control vector or another steering setting on) is set aside only with keep_steered, and then in RAM
+//   only: set_steer gives every kept conversation up when the steering changes, so the kept ones always match
+//   the live setting. With keep_shared_copy, a kept conversation that a prompt only shares a start with is taken
+//   back as a copy and stays kept.
 //   THE FILE. save() writes the live and the kept conversations (the most recently used first, within file_bytes) to
 //   `file` under a temporary name, then renames it; load() reads them back as kept ones. Its layout (STATE.md section
 //   4): a header with the identity `key` (engine version, model file, K/V type, MTP), then one record per
@@ -46,6 +50,10 @@ struct convo_options {
     int      keep_max      = 0;           // conversations set aside besides the live one (0: none, PAUSE keep's one)
     uint64_t keep_bytes    = UINT64_MAX;  // what they may hold together in RAM
     int64_t  keep_min      = 1024;        // the shortest conversation set aside (inputs)
+    bool     keep_shared_copy = false;    // a kept conversation a prompt only shares a start with (it cuts it by
+                                          // keep_min or more) is taken back as a copy and stays kept
+    bool     keep_steered  = false;       // steered conversations are set aside too (RAM only: a change of the
+                                          // steering gives every kept one up, and the file never holds them)
     std::string file;                     // the kept conversations' file ("" : none)
     std::string key;                      // the identity a file must carry
     uint64_t file_bytes    = UINT64_MAX;  // the most the file may hold
