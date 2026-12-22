@@ -19620,6 +19620,8 @@ struct Workspace {
     float * ar_dma_sc_d1 = nullptr;
     int     idx_score_stride = 0, idx_batch_cap = 1, mqa_batch_cap = 8;
     int     idx_dyn_rows = 0;  // MAYA_NC_IDX_DYN=1: prompt rows per indexer/attention step (sel and top-k state sized for it)
+    float * kv_pcopy = nullptr;  // MAYA_NC_KV_PROMPT_COPY=1: VRAM copy of the K/V rows below the streaming ring
+    int64_t kv_pcopy_rows = 0;
     float * exp_up = nullptr, * router_wts = nullptr;
     float * ov_latent = nullptr, * ov_rwts = nullptr;
     int32_t * ov_rids = nullptr;
@@ -23925,8 +23927,27 @@ class cuda_backend final : public backend {
             const size_t o_rout    = moe_split;
             const size_t c2_end    = moe_split + align64((size_t) batch_max_ * E_);
             const size_t moe_end   = std::max(c1_end, c2_end);
+            // MAYA_NC_KV_PROMPT_COPY=1 (KV streaming, HIP): room after the sparse-attention scratch, free during that
+            // phase, for one layer's K/V rows that live only in pinned RAM (up to n_ctx - ring); only if it fits in
+            // the arena as sized for the other phases, so it costs no VRAM.
+            size_t  o_kvpc    = 0;
+            int64_t kvpc_rows = 0;
+#if defined(MAYA_USE_HIP)
+            static const bool kv_pcopy_env = (env_flag("MAYA_NC_KV_PROMPT_COPY") == 1);
+            if (kv_pcopy_env && kv_stream_on_ && kv_res_ > 0 && (int64_t) n_ctx_ > kv_res_ && !tp_) {
+                const int64_t rows = (int64_t) n_ctx_ - kv_res_;
+                const size_t  need = (size_t) rows * (kv_row_bytes(1, D_) + kv_row_bytes(1, Vd_));
+                const size_t  o    = align64(sp_end);
+                if (o + align64((need + 3u) / 4u) <= std::max(gdp_end, moe_end)) {
+                    o_kvpc    = o;
+                    kvpc_rows = rows;
+                }
+            }
+#endif
 
             float * scratch   = w.take(std::max({gdp_end, sp_end, moe_end}));
+            w.kv_pcopy        = kvpc_rows > 0 ? scratch + o_kvpc : nullptr;
+            w.kv_pcopy_rows   = kvpc_rows;
             w.qkv             = scratch + o_qkv;
             w.conv            = scratch + o_conv;
             w.gate            = scratch + o_gate;
@@ -34160,6 +34181,20 @@ class cuda_backend final : public backend {
         static const bool no_hip_wmma_mqa = (env_flag("MAYA_NC_NO_HIP_WMMA_MQA") == 1);
         const int64_t ring_lo_batch = (kv_res > 0 && pos0 + (int64_t) T > kv_res)
                                           ? (pos0 + (int64_t) T - kv_res) : 0;
+        // MAYA_NC_KV_PROMPT_COPY=1: a prompt step reads the K/V rows below the VRAM ring from pinned RAM over PCIe,
+        // row by row for every query (~2048 selected keys each), which made long prompts past the ring several
+        // times slower. Copy those rows once per layer call into free arena scratch and read them from there.
+        if (w.kv_pcopy != nullptr && mode == 1 && T > 8 && !use_d_pos0 && ring_lo_batch > 0 &&
+            ring_lo_batch <= w.kv_pcopy_rows && kv.h_k != nullptr && kv.h_v != nullptr) {
+            const size_t rb_k = kv_row_bytes(1, D_);
+            const size_t rb_v = kv_row_bytes(1, Vd_);
+            uint8_t * ck = reinterpret_cast<uint8_t *>(w.kv_pcopy);
+            uint8_t * cv = ck + (size_t) w.kv_pcopy_rows * rb_k;
+            NCCK(cudaMemcpyAsync(ck, kv.h_k, (size_t) ring_lo_batch * rb_k, cudaMemcpyHostToDevice, st));
+            NCCK(cudaMemcpyAsync(cv, kv.h_v, (size_t) ring_lo_batch * rb_v, cudaMemcpyHostToDevice, st));
+            k_ram_w = ck;
+            v_ram_w = cv;
+        }
         auto launch_hip_mqa_f16 = [&](const float * q_ptr, float * o_ptr, int64_t p0_in, int B_in,
                                       const int32_t * sel_ptr, int tk) {
 #if defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
