@@ -15823,6 +15823,62 @@ __global__ void moe_up_mxfp4_grouped_dp4a_kernel(const uint8_t * __restrict__ W,
 #endif
 }
 
+#if defined(MAYA_USE_HIP)
+// MAYA_NC_SHEXP_UP_PAIR=1: a one-token MoE step's shared-expert up GEMV (Q8_0, relu2) and its VRAM experts' MXFP4
+// up projections in one launch; the two are independent. Blocks [0, nbs) run
+// gemm_q8_0_packed_lds_nt_kernel<1, true, true>'s rows over a grid of nbs blocks, the others the HIP branch of
+// moe_up_mxfp4_grouped_dp4a_kernel over its (gxm x max_u) grid, flattened. Same code per output: bit-identical.
+__global__ __launch_bounds__(256)
+void shexp_up_moe_up_pair_kernel(const int4 * __restrict__ Wq, const __half * __restrict__ Wd,
+                                 const float * __restrict__ xs, float * __restrict__ ys, int ns_out, int ns_in, int nbs,
+                                 const uint8_t * __restrict__ W, const uint8_t * const * __restrict__ table,
+                                 uint64_t expert_stride, int n_in, int n_out, int k,
+                                 const int32_t * __restrict__ uniq_eids, const int32_t * __restrict__ exp_off,
+                                 const int32_t * __restrict__ sorted_pairs, const int32_t * __restrict__ d_n_uniq,
+                                 const int32_t * __restrict__ xq, const float * __restrict__ xd,
+                                 float * __restrict__ y, int gxm) {
+    if ((int) blockIdx.x < nbs) {
+        gemm_q8_0_packed_lds_nt_body<1, true, true>(Wq, Wd, xs, ns_in, ys, ns_out, ns_out, ns_in, (int) blockIdx.x, nbs);
+        return;
+    }
+    const int idx = (int) blockIdx.x - nbs;
+    const int u   = idx / gxm;
+    const int bxm = idx - u * gxm;
+    if (u >= *d_n_uniq) { return; }
+    const int warp = (int) threadIdx.x >> 5, lane = (int) threadIdx.x & 31;
+    const int row0 = bxm * 16 + warp;
+    if (row0 >= n_out) { return; }
+    const int  row1   = row0 + 8;
+    const bool has_r1 = (row1 < n_out);
+    const int       nb       = n_in >> 5;
+    const int32_t   eid      = uniq_eids[u];
+    const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
+    if (!exp_base) { return; }
+    const uint8_t * r0       = exp_base + (size_t) row0 * (size_t) nb * 17u;
+    const uint8_t * r1       = has_r1 ? (exp_base + (size_t) row1 * (size_t) nb * 17u) : r0;
+    const int       p0       = exp_off[u];
+    const int       p1       = exp_off[u + 1];
+    const int       blk_in_8 = lane >> 2;
+    const int       qword    = lane & 3;
+    for (int c0 = p0; c0 < p1; c0 += 16) {
+        const int m = (p1 - c0 < 16) ? (p1 - c0) : 16;
+        if (m <= 1) {
+            nc_hip_moe_up_chunk_2r<1>(r0, r1, has_r1, row0, row1, nb, n_out, k, sorted_pairs, c0, m, lane, blk_in_8, qword, xq, xd, y);
+        } else if (m <= 2) {
+            nc_hip_moe_up_chunk_2r<2>(r0, r1, has_r1, row0, row1, nb, n_out, k, sorted_pairs, c0, m, lane, blk_in_8, qword, xq, xd, y);
+        } else if (m <= 4) {
+            nc_hip_moe_up_chunk_2r<4>(r0, r1, has_r1, row0, row1, nb, n_out, k, sorted_pairs, c0, m, lane, blk_in_8, qword, xq, xd, y);
+        } else if (m <= 8) {
+            nc_hip_moe_up_chunk_2r<8>(r0, r1, has_r1, row0, row1, nb, n_out, k, sorted_pairs, c0, m, lane, blk_in_8, qword, xq, xd, y);
+        } else if (m <= 12) {
+            nc_hip_moe_up_chunk_2r<12>(r0, r1, has_r1, row0, row1, nb, n_out, k, sorted_pairs, c0, m, lane, blk_in_8, qword, xq, xd, y);
+        } else {
+            nc_hip_moe_up_chunk_2r<16>(r0, r1, has_r1, row0, row1, nb, n_out, k, sorted_pairs, c0, m, lane, blk_in_8, qword, xq, xd, y);
+        }
+    }
+}
+#endif
+
 __global__ void moe_down_slot_mxfp4_grouped_dp4a_kernel(const uint8_t * __restrict__ W,
                                                         const uint8_t * const * __restrict__ table,
                                                         uint64_t expert_stride, int n_in, int n_out,
@@ -31633,16 +31689,44 @@ class cuda_backend final : public backend {
 #endif
     }
 
-    void enqueue_vram_t1_pre(LayerGpu & l, Workspace & w, int T, cudaStream_t st) {
+    bool vram_t1_pre_ready(const Workspace & w, int T) const {
+        return (T == 1) && (n_exp_ <= 512) && cpu_moe_mapped_sync_ && d_moe_pack_h_ && d_moe_pack_flag_h_ &&
+               (w.lat_xq != nullptr) && (w.lat_xd != nullptr);
+    }
+
+#if defined(MAYA_USE_HIP)
+    // MAYA_NC_SHEXP_UP_PAIR=1: whether shexp_up_moe_up_pair_kernel can stand in for exactly the shared-expert up
+    // GEMV launch_gemv would run and the VRAM experts' up projection enqueue_vram_t1_pre would run.
+    bool shexp_up_pair_ok(const LayerGpu & l, const Workspace & w, int T) const {
+        static const bool on = (env_flag("MAYA_NC_SHEXP_UP_PAIR") == 1) && (env_flag("MAYA_NC_Q8_LDS") != 0);
+        const DevMat & su = l.ffn_up_shexp;
+        return on && vram_t1_pre_ready(w, T) && bf16_gemv_mode_ == 2 && !w.integrated && su.type == T_Q8_0 &&
+               su.q8_q != nullptr && su.n_in == (int64_t) E_ && su.n_out == (int64_t) Fx_ && E_ <= 4096 &&
+               (E_ % 32) == 0 && l.ffn_up_exps.type == T_MXFP4;
+    }
+    void launch_shexp_up_moe_up_pair(LayerGpu & l, Workspace & w, cudaStream_t st) {
+        const DevMat & su = l.ffn_up_shexp;
+        w.q8_x_src = nullptr;
+        const int nbs   = std::min(grid_for((int) su.n_out, 8), std::max(1, w.n_sm * 4));
+        const int gxm   = grid_for((int) Fx_, 16);
+        const int max_u = std::min<int>((int) n_exp_, (int) k_);
+        shexp_up_moe_up_pair_kernel<<<nbs + gxm * max_u, 256, 0, st>>>(
+            su.q8_q, su.q8_d, w.ffn_in, w.buf_a, (int) su.n_out, (int) E_, nbs,
+            l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, (int) k_,
+            w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.lat_xq, w.lat_xd, w.exp_up, gxm);
+        NCCK(cudaGetLastError());
+    }
+#endif
+
+    // skip_up: the up projection already ran (shexp_up_moe_up_pair_kernel); only with vram_t1_pre_ready.
+    void enqueue_vram_t1_pre(LayerGpu & l, Workspace & w, int T, cudaStream_t st, bool skip_up = false) {
 #if defined(MAYA_USE_SYCL)
-        (void) l; (void) w; (void) T; (void) st;
+        (void) l; (void) w; (void) T; (void) st; (void) skip_up;
 #else
         const int n_pairs = T * (int) k_;
         const int max_u = std::min<int>((int) n_exp_, n_pairs);
         const int grp_r = 16;
-        const bool t1_pre_ready = (T == 1) && (n_exp_ <= 512) &&
-                                  cpu_moe_mapped_sync_ && d_moe_pack_h_ && d_moe_pack_flag_h_ &&
-                                  (w.lat_xq != nullptr) && (w.lat_xd != nullptr);
+        const bool t1_pre_ready = vram_t1_pre_ready(w, T);
         if (!t1_pre_ready) {
             moe_group_kernel<<<1, 256, 0, st>>>(w.ov_rids, n_pairs, (int) n_exp_,
                                                 w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, l.up_table_d);
@@ -31653,7 +31737,9 @@ class cuda_backend final : public backend {
         }
         const int32_t * up_xq = t1_pre_ready ? w.lat_xq : w.xq;
         const float *   up_xd = t1_pre_ready ? w.lat_xd : w.xd;
-        if (l.ffn_up_exps.type == T_MXFP4) {
+        if (skip_up && t1_pre_ready) {
+            // done by shexp_up_moe_up_pair_kernel
+        } else if (l.ffn_up_exps.type == T_MXFP4) {
             moe_up_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) Fx_, grp_r), (unsigned) max_u, 1u), 256, 0, st>>>(
                 l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, (int) k_,
                 w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, up_xq, up_xd, w.exp_up);
@@ -38625,9 +38711,20 @@ class cuda_backend final : public backend {
                                     launch_wide_write(cw, nl.hc_attn_ret, nl.hc_attn_write, cw.mixer, T, cur_st);
                                     launch_wide_read(cw, nl.hc_ffn_read, nl.ffn_norm, cw.ffn_in, T, cur_st, false);
                                 }
-                                launch_gemm(cw, nl.ffn_up_shexp, cw.ffn_in, (int) E_, cw.buf_a, (int) Fx_, T, false, cur_st, /*relu2=*/true);
+#if defined(MAYA_USE_HIP)
+                                const bool up_pair = shexp_up_pair_ok(nl, cw, T);
+#else
+                                const bool up_pair = false;
+#endif
+                                if (up_pair) {
+#if defined(MAYA_USE_HIP)
+                                    launch_shexp_up_moe_up_pair(nl, cw, cur_st);
+#endif
+                                } else {
+                                    launch_gemm(cw, nl.ffn_up_shexp, cw.ffn_in, (int) E_, cw.buf_a, (int) Fx_, T, false, cur_st, /*relu2=*/true);
+                                }
                                 launch_gemm(cw, nl.ffn_down_shexp, cw.buf_a, (int) Fx_, cw.ffn_out, (int) E_, T, false, cur_st);
-                                enqueue_vram_t1_pre(nl, cw, T, cur_st);
+                                enqueue_vram_t1_pre(nl, cw, T, cur_st, /*skip_up=*/up_pair);
                                 rmsnorm_add_wait_kernel<<<T, 256, 0, cur_st>>>(
                                     cw.routed, d_moe_routed_h_, nl.ffn_routed_norm, cw.routed_norm, (int) L_, rms_eps_,
                                     const_cast<const uint32_t *>(d_moe_done_flag_h_), d_moe_pack_seq_h_, m_idx);
