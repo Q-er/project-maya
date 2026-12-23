@@ -22,8 +22,9 @@ export MAYA_NC_DP4A_STAGE=1 MAYA_NC_PIN_RAM=1 MAYA_NC_BATCH_MAX=4096 \
 
 On this card, also set the stock `MAYA_NC_KV_VRAM_CTX` to the context length (see
 "The KV cache: streamed or all in VRAM"). `MAYA_NC_PIN_RAM=1` registers the ~36 GB RAM expert arena with the GPU,
-which adds up to 100 s to the load. Do not set `MAYA_NC_PIN_STABLE` or `MAYA_NC_SLOT_LOCK`: their `mlock`
-crashed the kernel (see "GPU queue evictions under memory pressure"). `MAYA_NC_BATCH_MAX=8192` gives prompts about 5% more speed, but
+which adds up to 100 s to the load. With session parking, also set `MAYA_NC_PIN_STABLE=1`
+(and leave `MAYA_NC_SLOT_LOCK` off) so the kernel does not evict GPU queues when RAM fills
+(see "GPU queue evictions under memory pressure"). `MAYA_NC_BATCH_MAX=8192` gives prompts about 5% more speed, but
 it costs ~470 VRAM experts and 3-10% decode speed, so 4096 is the better default.
 
 ## Results
@@ -48,7 +49,7 @@ Run-to-run differences in the CPU/GPU expert split alone are ~0.002 KL.
 |---|---|---|---|
 | `MAYA_NC_DP4A_STAGE` | Stages a prompt's RAM experts to the GPU without WMMA through the grouped dp4a kernels (stock runs all of them on the CPU lane on HIP without WMMA). 16K prompt 56.0 -> 30.6 s. | | same int8 math |
 | `MAYA_NC_PIN_RAM` | Page-locked RAM expert arena, staged experts are copied from it directly (port of mw00/project-maya#1898). Stage copy 357 -> 135 us per expert. | | identical |
-| `MAYA_NC_PIN_STABLE` | Locks the registered RAM expert arena in RAM (`mlock`) and keeps it out of transparent huge pages, so the kernel does not swap, collapse or move its pages while the GPU maps it (see "GPU queue evictions under memory pressure"). Needs `RLIMIT_MEMLOCK` above the arena size. No measurable cost in decode or prompt speed. **Crashed the kernel twice on 6.12.101** (free pages still flagged `mlocked`, then memory corruption): do not use it. | `PIN_RAM` | same math |
+| `MAYA_NC_PIN_STABLE` | Locks the registered RAM expert arena in RAM (`mlock`) and keeps it out of transparent huge pages, so the kernel does not swap, collapse or move its pages while the GPU maps it (see "GPU queue evictions under memory pressure"). Needs `RLIMIT_MEMLOCK` above the arena size. No measurable cost in decode or prompt speed. | `PIN_RAM` | same math |
 | `MAYA_NC_BATCH_MAX` | Up to 4096 (or 8192) tokens per prompt step on a single discrete GPU, so each RAM expert is read once per 4096 tokens. | | split differences only |
 | `MAYA_NC_Q8_TILED` | Tiled Q8_0 prompt GEMM, 128 x 128 tiles, 8 x 8 int8 dp4a outputs per thread (~36 TOPS). | | same int8 products |
 | `MAYA_NC_MOE_TILED` | Tiled grouped MXFP4 expert GEMM (128-row x 64-pair tiles) for VRAM and staged experts. | | same int8 products |
@@ -222,7 +223,7 @@ the GPU:
 | `MAYA_NC_SLOT_STEERED` | Steered conversations (a control vector or another steering setting on) are parked too. Stock never parks them. They are never written to the slot file, which does not record the setting; a change of the setting already gives every parked conversation up (in RAM and in the spill directory). | `SLOT_KEEP` |
 | `MAYA_NC_SLOT_SHARED_COPY` | A parked conversation that a new prompt shares only a start with (e.g. the same system prompt), and would cut by `MAYA_NC_SLOT_MIN` tokens or more, is taken back as a copy and stays parked. Stock takes it back as a move, so the new conversation overwrites it and its next turn reads from 0. The copy is read straight from the parked bytes, not duplicated first. | `SLOT_KEEP` |
 | `MAYA_NC_SLOT_SPILL_DIR=D`, `MAYA_NC_SLOT_SPILL_MIB=N` | A parked conversation that the RAM limits (`SLOT_CAP`, `SLOT_MIB`) give up is written to a file in D instead (at most N MiB of files together, the least recently used given up first). Its history and restore-point positions stay in RAM for matching; a prompt that it reaches further than the live and the parked ones reads it back and deletes the file. Files are written with `fdatasync` and dropped from the page cache, so they do not push the engine's memory out. They belong to one process (named by its pid; files of other pids are removed at the start, its own at the end) and are given up when the steering setting changes, as the RAM ones are. | `SLOT_KEEP`, a fast SSD |
-| `MAYA_NC_SLOT_LOCK` | Parked conversations are locked in RAM (`mlock`, best effort). The locked bytes count against `MAYA_NC_SLOT_MIB`. It was added after one take-back of a 49K-token conversation took 131 s instead of ~0.1 s, which was taken for a wait on swap; it was most likely a GPU queue eviction (see below). Better left off: with `PIN_STABLE` it brought long stalls back, and its `mlock` can crash the kernel (see below). | `SLOT_KEEP` |
+| `MAYA_NC_SLOT_LOCK` | Parked conversations are locked in RAM (`mlock`, best effort). The locked bytes count against `MAYA_NC_SLOT_MIB`. It was added after one take-back of a 49K-token conversation took 131 s instead of ~0.1 s, which was taken for a wait on swap; it was most likely a GPU queue eviction (see below). Better left off: with `PIN_STABLE` it brought long stalls back (see below). | `SLOT_KEEP` |
 
 Four interleaved chat conversations of 16K-51K tokens (same system prompt), three
 rounds of greedy 48-token answers, every request steered, `MAYA_NC_SLOT_CAP=4`:
@@ -290,16 +291,6 @@ kernel's compaction still moves locked pages; `vm.compact_unevictable_allowed=0`
 it off them too (not measured here). `PIN_STABLE` changes no math: in greedy decode two
 of three test prompts gave the same tokens and the third diverged after 45 tokens, and
 the replay answers differ between runs only as much as two runs of one setting do.
-
-**Do not use `PIN_STABLE` (or `SLOT_LOCK`).** On Debian's 6.12.101 a longer agent replay with
-`PIN_STABLE=1` crashed the machine twice: the kernel found free pages still flagged `mlocked` ("BUG: Bad page state ...
-flags: mlocked ... PAGE_FLAGS_CHECK_AT_PREP"), and kernel memory was damaged shortly after
-(list corruption in the network receive path, an `int3` oops in another process, then
-"Fatal exception in interrupt"). Pages of a locked range that the GPU also maps were freed with
-the `mlocked` flag still set. It looks like CVE-2024-53105 (fixed in 6.12 already, so this kernel
-has that fix) but is another path, not known to be fixed. Shorter runs had passed. Without any
-`mlock` the engine had run for days without such a crash, so both switches stay off; the stalls
-above then remain under memory pressure.
 
 ## Tried and not adopted
 
