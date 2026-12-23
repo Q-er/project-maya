@@ -27903,7 +27903,9 @@ class cuda_backend final : public backend {
         uint8_t        save_vw;
         uint8_t        head_mode;
         uint8_t        kv_mode;
+        uint8_t        ablate = 0;  // MAYA_NC_STEERED_GRAPH: a steered step's graph (the direction projected out)
         bool operator<(const CpuMoeLayerGraphKey & o) const {
+            if (ablate != o.ablate)       { return ablate < o.ablate; }
             if (seq != o.seq)             { return seq < o.seq; }
             if (post_il != o.post_il)     { return post_il < o.post_il; }
             if (start_il != o.start_il)   { return start_il < o.start_il; }
@@ -27935,6 +27937,52 @@ class cuda_backend final : public backend {
     std::vector<float> ablate_scale_;
     std::vector<float> ablate_cap_buf_;
     std::vector<float> ablate_cap_streams_;
+    // MAYA_NC_MOE_TIMING=1 (a diagnostic): per decode / verify step size T, the host's time in one CPU-MoE layer
+    // call from entry to the routing being there (wait), in the CPU expert batch (cpu), and the time from the
+    // previous call's end to this call's entry (gap), averaged over the calls since the last line (every 4096).
+    static bool moe_timing_on() {
+        static const bool on = (env_flag("MAYA_NC_MOE_TIMING") == 1);
+        return on;
+    }
+    struct MoeTiming {
+        double   wait[9] = {}, cpu[9] = {}, gap[9] = {}, uniq[9] = {}, vram[9] = {};
+        uint64_t calls[9] = {}, total = 0;
+        std::chrono::steady_clock::time_point last_end{};
+    } mt_;
+    void moe_timing_add(int T, int n_cpu_u, int n_gpu_u, std::chrono::steady_clock::time_point t0,
+                        std::chrono::steady_clock::time_point t1, std::chrono::steady_clock::time_point t2) {
+        const int b = std::min(std::max(T, 1), 8);
+        auto us = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point z) {
+            return std::chrono::duration<double, std::micro>(z - a).count();
+        };
+        const double g = (mt_.last_end.time_since_epoch().count() != 0) ? us(mt_.last_end, t0) : 0.0;
+        mt_.wait[b] += us(t0, t1);
+        mt_.cpu[b]  += us(t1, t2);
+        mt_.gap[b]  += (g < 20000.0) ? g : 0.0;
+        mt_.uniq[b] += n_cpu_u;
+        mt_.vram[b] += n_gpu_u;
+        ++mt_.calls[b];
+        mt_.last_end = std::chrono::steady_clock::now();
+        if (++mt_.total % 4096u == 0u) {
+            for (int i = 1; i <= 8; ++i) {
+                if (mt_.calls[i] == 0) { continue; }
+                const double c = (double) mt_.calls[i];
+                std::fprintf(stderr, "maya-nemochonk: moe timing T=%d calls=%llu wait=%.1fus cpu=%.1fus gap=%.1fus "
+                                     "cpu_experts=%.2f vram_experts=%.2f\n",
+                             i, (unsigned long long) mt_.calls[i], mt_.wait[i] / c, mt_.cpu[i] / c, mt_.gap[i] / c,
+                             mt_.uniq[i] / c, mt_.vram[i] / c);
+                mt_.wait[i] = mt_.cpu[i] = mt_.gap[i] = mt_.uniq[i] = mt_.vram[i] = 0.0;
+                mt_.calls[i] = 0;
+            }
+        }
+    }
+    // MAYA_NC_STEERED_GRAPH=1: a steered decode / verify step (set_steer: the projected direction) runs through the
+    // CPU-MoE layer graphs too instead of ungraphed; the graphs are keyed by it, and set_steer / clear_steer drop
+    // them (clear_tp_graphs).
+    static bool steered_graph_on() {
+        static const bool on = (env_flag("MAYA_NC_STEERED_GRAPH") == 1);
+        return on;
+    }
     void clear_tp_graphs() {
         for (auto & kv : tp_graphs_) {
             for (int d = 0; d < tp_n_; ++d) {
@@ -31783,6 +31831,9 @@ class cuda_backend final : public backend {
         DevCtx & d = devs_[(size_t) l.di];
         const int n_pairs = T * (int) k_;
         const int nh = (l.ram_n_parts > 0) ? l.ram_n_parts : 1;
+        const bool mtime = moe_timing_on();
+        const auto mt0 = mtime ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        auto mt1 = mt0, mt2 = mt0;
 
         // Enqueue shared expert on st BEFORE syncing pack so mixer + shared expert run while CPU executes!
         if (!shexp_already_done) {
@@ -31883,6 +31934,7 @@ class cuda_backend final : public backend {
 #endif
             }
             std::atomic_thread_fence(std::memory_order_acquire);
+            if (mtime) { mt1 = std::chrono::steady_clock::now(); }
             rids_h = reinterpret_cast<const int32_t *>(h_moe_pack_);
             rwts_h = reinterpret_cast<const float *>(h_moe_pack_ + n_pairs);
             lat_h  = reinterpret_cast<const float *>(h_moe_pack_ + 2 * n_pairs);
@@ -32240,11 +32292,13 @@ class cuda_backend final : public backend {
                 dn_arr[X] = moe_c_dn_ptrs_[X].data();
             }
             float * cpu_out_dst = mapped_ret ? h_moe_routed_map_ : h_moe_routed_;
+            if (mtime && mt1 == mt0) { mt1 = std::chrono::steady_clock::now(); }
             if (l.ffn_up_exps.type == T_MXFP4 && l.ffn_down_exps.type == T_MXFP4) {
                 nc::mxfp4_moe_cpu_batch(moe_cpu_pool_ptrs_.data(), nh, moe_cpu_scratch_,
                                         n_cpu_u, up_arr, dn_arr,
                                         moe_c_off_.data(), moe_c_toks_.data(), moe_c_wts_.data(),
                                         lat_h, cpu_out_dst, T, (int) L_, (int) Fx_);
+                if (mtime) { mt2 = std::chrono::steady_clock::now(); }
             } else {
                 nc::iq_moe_cpu_batch(moe_cpu_pool_ptrs_.data(), nh, moe_iq_cpu_scratch_,
                                      l.ffn_up_exps.type, l.ffn_down_exps.type, n_cpu_u, up_arr, dn_arr,
@@ -32297,6 +32351,7 @@ class cuda_backend final : public backend {
             NCCK(cudaMemsetAsync(w.routed, 0, (size_t) T * (size_t) L_ * sizeof(float), st));
         }
 
+        if (mtime) { moe_timing_add(T, n_cpu_u, n_gpu_u, mt0, mt1, mt2 == mt0 ? mt1 : mt2); }
         if (skip_post) {
             return (allow_fuse_ww && (E_ & 3) == 0);
         }
@@ -38200,7 +38255,7 @@ class cuda_backend final : public backend {
 #endif
         const int max_layer_graph_t = full_graph_cap_ok ? kVerifyWindow : std::min(4, kVerifyWindow);
         const bool use_layer_graph = layer_graph_enabled && (!layer_graph_oom_) && (!use_pipe_graph) && (!use_mixed_graph) && (!mixed_helper_) &&
-                                     (!do_ablate) && (!capturing) &&
+                                     (!do_ablate || steered_graph_on()) && (!capturing) &&
                                      cpu_moe_ && cpu_moe_mapped_sync_ &&
                                      (d_moe_pack_h_ != nullptr) && (d_moe_pack_flag_h_ != nullptr) &&
                                      (d_moe_pack_seq_h_ != nullptr) &&
@@ -38607,6 +38662,16 @@ class cuda_backend final : public backend {
                                          cudaMemcpyHostToDevice, devs_[di].stream));
                 }
                 cudaSetDevice(devs_[0].runtime);
+                // MAYA_NC_STEERED_GRAPH=1: the direction projections of a steered step go into the graphs below, at
+                // the same two points per layer as run_layer's (the mixer's output, the FFN's output once shared and
+                // routed experts are added); the fused write that would skip the FFN sum is not used then.
+                auto ab_layer = [&](uint32_t idx) -> bool {
+                    return do_ablate && idx < ablate_scale_.size() && ablate_scale_[idx] != 0.0f;
+                };
+                auto ab_project = [&](float * y, uint32_t idx, cudaStream_t s_) {
+                    launch_ablate_project(y, devs_[(size_t) layers_[idx].di].ablate_dir + (size_t) idx * (size_t) E_, T,
+                                          ablate_scale_[idx], s_);
+                };
                 // Segment-fused CUDA/HIP Graphs for CPU-MoE decode:
                 // Fuse each Phase-C(prev) + all consecutive non-MoE/VRAM-only layers on the same GPU +
                 // Phase-A(next) (or the LM head on the final segment) into ONE graph launch, collapsing
@@ -38670,7 +38735,8 @@ class cuda_backend final : public backend {
                     const cudaStream_t cur_st = devs_[0].stream;
                     Workspace & cw = devs_[0].ws;
                     const bool need_head = (lmode != logits_mode::none || mtp_);
-                    TpGraphKey fkey{&st, T, use_sel, save_vw ? (uint8_t) 1 : (uint8_t) 0, mode_k, 0u, (uint8_t) st.kv_mode};
+                    TpGraphKey fkey{&st, T, use_sel, save_vw ? (uint8_t) 1 : (uint8_t) 0, mode_k,
+                                    do_ablate ? (uint8_t) 1 : (uint8_t) 0, (uint8_t) st.kv_mode};
                     auto it = cpu_moe_full_graphs_.find(fkey);
                     const bool cap_now = (it == cpu_moe_full_graphs_.end());
                     if (cap_now) {
@@ -38684,7 +38750,8 @@ class cuda_backend final : public backend {
                         NCCK(cudaStreamBeginCapture(cur_st, cudaStreamCaptureModeRelaxed));
                         for (uint32_t il = 0; il < n_layer_; ++il) {
                             if (is_whole_graph_layer(il, 0)) {
-                                run_layer(layers_[il], st, cw, pos0, T, save_vw, cur_st, use_sel != 0, /*use_d_pos0=*/true, false);
+                                run_layer(layers_[il], st, cw, pos0, T, save_vw, cur_st, use_sel != 0, /*use_d_pos0=*/true, false,
+                                          false, il, do_ablate);
                                 if (layers_[il].ffn == ffn_kind::moe) { ++ent.vram_moe_layers; }
                             } else {
                                 const uint32_t m_idx = (uint32_t) ent.cpu_moe_layers.size();
@@ -38702,6 +38769,7 @@ class cuda_backend final : public backend {
                                 dispatch_cpu_moe_early(nl, cw, T, cur_st, /*graph_seq=*/true, /*seq_off=*/m_idx);
                                 if (nl.mixer == mixer_kind::gdp) { run_gdp(nl, st, cw, T, save_vw, cur_st); }
                                 else { run_sparse(nl, st, cw, pos0, T, cur_st, use_sel != 0, /*use_d_pos0=*/true); }
+                                if (ab_layer(il)) { ab_project(cw.mixer, il, cur_st); }
                                 if ((E_ & 3) == 0 && E_ <= 4096 && (S_ == 3 || S_ == 4)) {
                                     wide_write_read_rmsnorm_kernel<<<T, 256, (size_t) E_ * sizeof(float), cur_st>>>(
                                         cw.streams, cw.mixer, nl.hc_attn_ret, nl.hc_attn_write,
@@ -38730,7 +38798,12 @@ class cuda_backend final : public backend {
                                     const_cast<const uint32_t *>(d_moe_done_flag_h_), d_moe_pack_seq_h_, m_idx);
                                 NCCK(cudaGetLastError());
                                 launch_gemm(cw, nl.ffn_latent_up, cw.routed_norm, (int) L_, cw.routed_out, (int) E_, T, false, cur_st);
-                                if ((E_ & 3) == 0) {
+                                if (ab_layer(il)) {
+                                    add_kernel<<<grid_for(T * (int) E_, 256), 256, 0, cur_st>>>(cw.ffn_out, cw.routed_out, T * (int) E_);
+                                    NCCK(cudaGetLastError());
+                                    ab_project(cw.ffn_out, il, cur_st);
+                                    launch_wide_write(cw, nl.hc_ffn_ret, nl.hc_ffn_write, cw.ffn_out, T, cur_st);
+                                } else if ((E_ & 3) == 0) {
                                     const int e4 = (int) (E_ >> 2);
                                     wide_write_add2_kernel<<<dim3((unsigned) grid_for(e4, 256), (unsigned) T, 1), 256, 0, cur_st>>>(
                                         cw.streams, cw.ffn_out, cw.routed_out, nl.hc_ffn_ret, nl.hc_ffn_write, e4, (int) S_);
@@ -38807,7 +38880,12 @@ class cuda_backend final : public backend {
                                 launch_rmsnorm(cw.routed, pl.ffn_routed_norm, cw.routed_norm, (int) L_, T, cur_st);
                             }
                             launch_gemm(cw, pl.ffn_latent_up, cw.routed_norm, (int) L_, cw.routed_out, (int) E_, T, false, cur_st);
-                            if ((E_ & 3) == 0) {
+                            if (ab_layer((uint32_t) post_il)) {
+                                add_kernel<<<grid_for(T * (int) E_, 256), 256, 0, cur_st>>>(cw.ffn_out, cw.routed_out, T * (int) E_);
+                                NCCK(cudaGetLastError());
+                                ab_project(cw.ffn_out, (uint32_t) post_il, cur_st);
+                                launch_wide_write(cw, pl.hc_ffn_ret, pl.hc_ffn_write, cw.ffn_out, T, cur_st);
+                            } else if ((E_ & 3) == 0) {
                                 const int e4 = (int) (E_ >> 2);
                                 wide_write_add2_kernel<<<dim3((unsigned) grid_for(e4, 256), (unsigned) T, 1), 256, 0, cur_st>>>(
                                     cw.streams, cw.ffn_out, cw.routed_out, pl.hc_ffn_ret, pl.hc_ffn_write, e4, (int) S_);
@@ -38819,7 +38897,8 @@ class cuda_backend final : public backend {
                             }
                         }
                         for (uint32_t k = s_il; k < j_end; ++k) {
-                            run_layer(layers_[k], st, cw, pos0, T, save_vw, cur_st, use_sel != 0, /*use_d_pos0=*/true, false);
+                            run_layer(layers_[k], st, cw, pos0, T, save_vw, cur_st, use_sel != 0, /*use_d_pos0=*/true, false,
+                                      false, k, do_ablate);
                             if (layers_[k].ffn == ffn_kind::moe) { ++vram_moe_cnt; }
                         }
                         if (ends_with_pre) {
@@ -38836,6 +38915,7 @@ class cuda_backend final : public backend {
                             dispatch_cpu_moe_early(nl, cw, T, cur_st, /*graph_seq=*/graph_seq_mode);
                             if (nl.mixer == mixer_kind::gdp) { run_gdp(nl, st, cw, T, save_vw, cur_st); }
                             else { run_sparse(nl, st, cw, pos0, T, cur_st, use_sel != 0, /*use_d_pos0=*/true); }
+                            if (ab_layer(j_end)) { ab_project(cw.mixer, j_end, cur_st); }
                             if ((E_ & 3) == 0 && E_ <= 4096 && (S_ == 3 || S_ == 4)) {
                                 wide_write_read_rmsnorm_kernel<<<T, 256, (size_t) E_ * sizeof(float), cur_st>>>(
                                     cw.streams, cw.mixer, nl.hc_attn_ret, nl.hc_attn_write,
@@ -38863,7 +38943,8 @@ class cuda_backend final : public backend {
                         emit_seg_body(dummy, /*graph_seq_mode=*/false);
                         return;
                     }
-                    CpuMoeLayerGraphKey lkey{&st, post_il, s_il, T, use_sel, save_vw ? (uint8_t) 1 : (uint8_t) 0, hmode, (uint8_t) st.kv_mode};
+                    CpuMoeLayerGraphKey lkey{&st, post_il, s_il, T, use_sel, save_vw ? (uint8_t) 1 : (uint8_t) 0, hmode, (uint8_t) st.kv_mode,
+                                             do_ablate ? (uint8_t) 1 : (uint8_t) 0};
                     auto it = cpu_moe_layer_graphs_.find(lkey);
                     const bool cap_now = (it == cpu_moe_layer_graphs_.end());
                     if (cap_now) {
@@ -38951,7 +39032,7 @@ class cuda_backend final : public backend {
                     } else {
                         // Ungraphed fallback layer on cur_di
                         run_layer(layers_[il], st, devs_[(size_t) cur_di].ws, pos0, T, save_vw,
-                                  devs_[(size_t) cur_di].stream, false, false, false);
+                                  devs_[(size_t) cur_di].stream, false, false, false, false, il, do_ablate);
                         ++il;
                     }
                 }

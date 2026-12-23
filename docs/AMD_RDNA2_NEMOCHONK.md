@@ -16,7 +16,8 @@ export MAYA_NC_DP4A_STAGE=1 MAYA_NC_PIN_RAM=1 MAYA_NC_BATCH_MAX=4096 \
        MAYA_NC_IDX_TILED=1 MAYA_NC_IDX_T128=1 MAYA_NC_IDX_DYN=1 MAYA_NC_ATTN_DPP=1 \
        MAYA_NC_KV_PROMPT_COPY=1 MAYA_NC_WS_POOLED=1 MAYA_NC_VISION_SCRATCH=1 \
        MAYA_NC_EXP_PROMOTE=1 MAYA_NC_PROMOTE_DMA=1 MAYA_NC_PROMOTE_ASYNC=1 \
-       MAYA_NC_PCIE_KEEPALIVE=1 MAYA_NC_ROUTER_PAIR=1 MAYA_NC_SHEXP_UP_PAIR=1
+       MAYA_NC_PCIE_KEEPALIVE=1 MAYA_NC_ROUTER_PAIR=1 MAYA_NC_SHEXP_UP_PAIR=1 \
+       MAYA_NC_STEERED_GRAPH=1
 ```
 
 `MAYA_NC_PIN_RAM=1` page-locks the ~36 GB RAM expert arena, which adds up to
@@ -64,6 +65,7 @@ Run-to-run differences in the CPU/GPU expert split alone are ~0.002 KL.
 | `MAYA_NC_PROMOTE_ASYNC` | Prompt-time swaps run on their own stream while the next chunk computes. Each layer waits for its swaps before it next uses its experts, and decode steps wait for all of them. 16K prompt 9.88 -> 9.27 s. | `PROMOTE_DMA` | bit-identical |
 | `MAYA_NC_ROUTER_PAIR` | A one-token MoE step runs its FP32 router GEMV and Q8_0 latent-down GEMV (same input) in one launch: 44.6 -> 32.1 us per MoE layer, decode -1.5% per token. | | bit-identical |
 | `MAYA_NC_SHEXP_UP_PAIR` | A one-token MoE step runs the shared expert's Q8_0 up GEMV and the VRAM experts' MXFP4 up projections (independent) in one launch: 144.0 -> 137.1 us per MoE layer, decode -0.5% per token. | | bit-identical |
+| `MAYA_NC_STEERED_GRAPH` | A steered decode or verify step (`set_steer`: a direction projected out of every layer) runs through the CPU-MoE layer graphs instead of ungraphed. The two projections per layer sit where `run_layer` has them. Graph keys carry the flag, and `set_steer` / `clear_steer` drop the graphs. Steered steps: 1 row 23.3 -> 22.4 ms, 2 rows 32.5 -> 30.6 ms; agent-like bench (below) 49.97 -> 51.27 tok/s. | steering on | greedy logprobs within run-to-run noise |
 | `MAYA_NC_PCIE_KEEPALIVE` | Each decode or verify step starts one wave on a side stream that reads a host-mapped word every ~4 us, which removes the extra launch wait described below. The step parks the wave when it returns, because `hipFree`, `hipHostFree` and device syncs wait for every stream. Decode 3-5% faster: 800 tokens 15.55 -> 15.0 s, 400 tokens after 16K 8.16 -> 7.81 s, serve with MTP 47.6 -> 49.6 tok/s. | single GPU | identical (the wave writes nothing) |
 
 `--mtp` also loads the `nemochonk-mtp` drafter files made for the merbanan engine.
@@ -149,6 +151,40 @@ The engine's existing `MAYA_NC_MTP_MIN_K=1` (always draft at least one MTP token
 verify keeps the output exact) beats the timing-based policy with these switches: 12
 interleaved 400-token requests each, 51.7 vs 50.7 tok/s at temperature 0 and 48.8 vs
 47.7 tok/s at temperature 1.0.
+
+## Decode at long context: the CPU experts
+
+Bench: three code prompts of 33K, 58K and 68K tokens, each answered three times with
+600 tokens. The prompt is reused, so this measures decode only. Server defaults apply:
+temperature 1.0, MTP and lookup drafts. Two diagnostics show where a step's time goes.
+`MAYA_NC_POLICY_LOG=1` appends the draft policy's measured verify cost per row count to
+each request's log line. `MAYA_NC_MOE_TIMING=1` prints the host's time per CPU-MoE layer
+call: the wait for the GPU's routing, then the CPU expert batch.
+
+| rows in the step | verify ms | host wait per MoE layer | CPU batch per MoE layer | CPU experts per layer |
+|---:|---:|---:|---:|---:|
+| 1 | 21.9 | 267 us | 417 us | 4.6 |
+| 2 | 31.4 | 343 us | 670 us | 7.5 |
+| 4 | 48.5 | 463 us | 1174 us | 13.2 |
+| 8 | 83.9 | 644 us | 2013 us | 22.5 |
+
+What the numbers show:
+
+- **Two halves of each MoE layer.** The 28 MoE layers cost almost exactly the sum of
+  the two columns: 28 x (267 + 417) us = 19.2 ms of a 21.9 ms one-row step.
+- **The wait is GPU time on the critical path.** It covers the previous layer's
+  combine, any dense or attention-only blocks in between, the next layer's norms, its
+  router and its pack. The mixer, the shared expert and the VRAM experts of a layer
+  already overlap the CPU batch, because the routed input is read before the mixer.
+- **The CPU batch is at the RAM limit.** It costs ~90 us per expert. A standalone
+  test streams 3.2 MB experts split over 10 threads at ~39 GB/s, ~85 us each, the same
+  with or without transparent huge pages. Only fewer RAM experts (more VRAM hits) make
+  this part cheaper.
+- **Each extra row costs ~8-9 ms,** about 3 more RAM experts per layer. That is why
+  drafts pay off less at long context than in short prose. On these prompts 60-73% of
+  the drafts are kept.
+- **The GPU part.** With the CPU batch replaced by zeros (outputs wrong, timing only),
+  a one-row step takes 18.1 ms. That is the GPU's own part, wait included.
 
 ## Session parking with several clients
 

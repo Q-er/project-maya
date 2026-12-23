@@ -2181,6 +2181,16 @@ struct serve_session::impl {
                         (unsigned long long) dst.kept[(int) draft_source::lookup],
                         (unsigned long long) dst.offered[(int) draft_source::lookup],
                         (unsigned long long) dst.appends, num(dst.draft_ms, 1).c_str(), num(dst.verify_ms, 1).c_str());
+            // MAYA_NC_POLICY_LOG=1 (a diagnostic): the draft policy's measured verify cost per row count in the
+            // current context band (v<rows>=<ms>(<weight>)) and the drafts kept / offered per draft position.
+            static const bool policy_log = [] { const char * v = std::getenv("MAYA_NC_POLICY_LOG"); return v && std::string(v) == "1"; }();
+            if (policy_log) {
+                fin += "; policy " + dpol.summary() + "; pos";
+                for (int i = 0; i < SPEC_MAX && dst.pos_offered[i] > 0; ++i) {
+                    fin += strf(" %d:%llu/%llu", i + 1, (unsigned long long) dst.pos_kept[i],
+                                (unsigned long long) dst.pos_offered[i]);
+                }
+            }
         }
         say(strf("nemochonk serve: prompt %lld tokens (%lld reused) in %s ms, %s tok/s; decode %lld tokens in %s ms, "
                  "%s tok/s; %s", (long long) n, (long long) reused, num(prompt_ms, 1).c_str(),
