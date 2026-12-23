@@ -21,8 +21,9 @@ export MAYA_NC_DP4A_STAGE=1 MAYA_NC_PIN_RAM=1 MAYA_NC_BATCH_MAX=4096 \
 ```
 
 On this card, also set the stock `MAYA_NC_KV_VRAM_CTX` to the context length (see
-"The KV cache: streamed or all in VRAM"). `MAYA_NC_PIN_RAM=1` page-locks the ~36 GB RAM expert arena, which adds up to
-100 s to the load. `MAYA_NC_BATCH_MAX=8192` gives prompts about 5% more speed, but
+"The KV cache: streamed or all in VRAM"). `MAYA_NC_PIN_RAM=1` registers the ~36 GB RAM expert arena with the GPU,
+which adds up to 100 s to the load; with session parking, also set `MAYA_NC_PIN_STABLE=1` and leave
+`MAYA_NC_SLOT_LOCK` off (see "GPU queue evictions under memory pressure"). `MAYA_NC_BATCH_MAX=8192` gives prompts about 5% more speed, but
 it costs ~470 VRAM experts and 3-10% decode speed, so 4096 is the better default.
 
 ## Results
@@ -47,6 +48,7 @@ Run-to-run differences in the CPU/GPU expert split alone are ~0.002 KL.
 |---|---|---|---|
 | `MAYA_NC_DP4A_STAGE` | Stages a prompt's RAM experts to the GPU without WMMA through the grouped dp4a kernels (stock runs all of them on the CPU lane on HIP without WMMA). 16K prompt 56.0 -> 30.6 s. | | same int8 math |
 | `MAYA_NC_PIN_RAM` | Page-locked RAM expert arena, staged experts are copied from it directly (port of mw00/project-maya#1898). Stage copy 357 -> 135 us per expert. | | identical |
+| `MAYA_NC_PIN_STABLE` | Locks the registered RAM expert arena in RAM (`mlock`) and keeps it out of transparent huge pages, so the kernel does not swap, collapse or move its pages while the GPU maps it (see "GPU queue evictions under memory pressure"). Needs `RLIMIT_MEMLOCK` above the arena size. No measurable cost in decode or prompt speed. | `PIN_RAM` | same math |
 | `MAYA_NC_BATCH_MAX` | Up to 4096 (or 8192) tokens per prompt step on a single discrete GPU, so each RAM expert is read once per 4096 tokens. | | split differences only |
 | `MAYA_NC_Q8_TILED` | Tiled Q8_0 prompt GEMM, 128 x 128 tiles, 8 x 8 int8 dp4a outputs per thread (~36 TOPS). | | same int8 products |
 | `MAYA_NC_MOE_TILED` | Tiled grouped MXFP4 expert GEMM (128-row x 64-pair tiles) for VRAM and staged experts. | | same int8 products |
@@ -220,7 +222,7 @@ the GPU:
 | `MAYA_NC_SLOT_STEERED` | Steered conversations (a control vector or another steering setting on) are parked too. Stock never parks them. They are never written to the slot file, which does not record the setting; a change of the setting already gives every parked conversation up (in RAM and in the spill directory). | `SLOT_KEEP` |
 | `MAYA_NC_SLOT_SHARED_COPY` | A parked conversation that a new prompt shares only a start with (e.g. the same system prompt), and would cut by `MAYA_NC_SLOT_MIN` tokens or more, is taken back as a copy and stays parked. Stock takes it back as a move, so the new conversation overwrites it and its next turn reads from 0. The copy is read straight from the parked bytes, not duplicated first. | `SLOT_KEEP` |
 | `MAYA_NC_SLOT_SPILL_DIR=D`, `MAYA_NC_SLOT_SPILL_MIB=N` | A parked conversation that the RAM limits (`SLOT_CAP`, `SLOT_MIB`) give up is written to a file in D instead (at most N MiB of files together, the least recently used given up first). Its history and restore-point positions stay in RAM for matching; a prompt that it reaches further than the live and the parked ones reads it back and deletes the file. Files are written with `fdatasync` and dropped from the page cache, so they do not push the engine's memory out. They belong to one process (named by its pid; files of other pids are removed at the start, its own at the end) and are given up when the steering setting changes, as the RAM ones are. | `SLOT_KEEP`, a fast SSD |
-| `MAYA_NC_SLOT_LOCK` | Parked conversations are locked in RAM (`mlock`, best effort). A parked conversation is cold memory, so under memory pressure the kernel swaps it out first, and taking it back then waits for swap. On this box (37 GB pinned, small swap) one take-back of a 49K-token conversation took 131 s instead of ~0.1 s. The locked bytes count against `MAYA_NC_SLOT_MIB`. | `SLOT_KEEP` |
+| `MAYA_NC_SLOT_LOCK` | Parked conversations are locked in RAM (`mlock`, best effort). The locked bytes count against `MAYA_NC_SLOT_MIB`. It was added after one take-back of a 49K-token conversation took 131 s instead of ~0.1 s, which was taken for a wait on swap; it was most likely a GPU queue eviction (see below). Better left off: with `PIN_STABLE` it brought long stalls back. | `SLOT_KEEP` |
 
 Four interleaved chat conversations of 16K-51K tokens (same system prompt), three
 rounds of greedy 48-token answers, every request steered, `MAYA_NC_SLOT_CAP=4`:
@@ -257,6 +259,37 @@ A thread of its own writes the file while the request that caused it goes on (wr
 it in line made those follow-up turns 1.4 s and 1.2 s); a prompt that needs a file still
 being written waits for it. The follow-up turns match the RAM-only run token for token
 (logprobs within 0.01).
+
+### GPU queue evictions under memory pressure
+
+On HIP, `MAYA_NC_PIN_RAM` registers the RAM expert arena with the GPU (`hipHostRegister`),
+but its pages are not pinned: the amdgpu driver follows the range through MMU notifiers.
+When the kernel swaps out, migrates (compaction) or collapses into a huge page any page
+of it, the driver evicts all of the process's GPU queues and maps the whole range again
+before they run on. With tens of GB registered, that takes seconds each time. The time
+shows in `/sys/class/kfd/kfd/proc/<pid>/stats_*/evicted_ms`. Parked conversations fill
+the RAM next to the arena, and the kernel starts to swap.
+
+An agent-style replay shows it: seven interleaved conversations of 3K-50K tokens, four
+rounds of 32-token answers (28 requests, each follow-up adds 200-1200 tokens), 2 GiB for
+parked conversations in RAM and 3 GiB in the spill directory, `SLOT_CAP=8`. The RAM is
+full and the small swap is in use:
+
+| `PIN_STABLE` | `SLOT_LOCK` | longest request | queues evicted | 21 follow-up turns |
+|---|---|---|---|---|
+| off | on | 14 s (one set-aside 12 s) | | 45.0 s |
+| off | on | hung after 24 requests (GPU idle, two threads spinning) | | |
+| off | on | 134 s (a 49K-token first prompt, 30 s otherwise) | 113 s | 32.7 s |
+| off | off | 26 s (one set-aside 24 s) | 54 s | 56.6 s |
+| on | on | 53 s (one set-aside 51 s) | 9 s | 95.1 s |
+| on | off (two runs) | follow-ups 3.1 s and 1.9 s at most | 7 s | 34.3 s, 31.8 s |
+
+`PIN_STABLE=1` with `SLOT_LOCK` off is the only combination without stalls. Locked
+parked conversations take RAM that the kernel then makes room for elsewhere, and the
+kernel's compaction still moves locked pages; `vm.compact_unevictable_allowed=0` keeps
+it off them too (not measured here). `PIN_STABLE` changes no math: in greedy decode two
+of three test prompts gave the same tokens and the third diverged after 45 tokens, and
+the replay answers differ between runs only as much as two runs of one setting do.
 
 ## Tried and not adopted
 

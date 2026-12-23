@@ -22608,7 +22608,13 @@ class cuda_backend final : public backend {
 #else
                                     if (posix_memalign(&p, 64u, sz) != 0) { p = nullptr; }
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-                                    if (p && sz >= (2ull << 20)) { (void) madvise(p, sz, MADV_HUGEPAGE); }
+                                    // MAYA_NC_PIN_STABLE=1 (with MAYA_NC_PIN_RAM=1): no huge pages for the arena the
+                                    // GPU maps (see the registration below), so khugepaged never works on it
+                                    static const bool pin_stable = env_flag("MAYA_NC_PIN_STABLE") == 1 &&
+                                                                   env_flag("MAYA_NC_PIN_RAM") == 1;
+                                    if (p && sz >= (2ull << 20)) {
+                                        (void) madvise(p, sz, pin_stable ? MADV_NOHUGEPAGE : MADV_HUGEPAGE);
+                                    }
 #endif
 #endif
                                     return reinterpret_cast<uint8_t *>(p);
@@ -22659,6 +22665,23 @@ class cuda_backend final : public backend {
                                             void * ps[2] = {l.up_ram_parts[X], l.dn_ram_parts[X]};
                                             const size_t bs[2] = {(size_t) n_ram * (size_t) up_ps, (size_t) n_ram * (size_t) dn_ps};
                                             for (int q = 0; q < 2; ++q) {
+#if defined(__linux__)
+                                                // MAYA_NC_PIN_STABLE=1: the registered arena is GPU-mapped user memory
+                                                // that the driver follows through MMU notifiers, not pinned pages: every
+                                                // swap-out, migration or huge-page collapse of one of its pages evicts
+                                                // all of the process's GPU queues until the range is mapped again
+                                                // (KFD evicted_ms; seconds each time with tens of GB registered).
+                                                // mlock keeps it out of swap (and, with the sysctl
+                                                // vm.compact_unevictable_allowed=0, out of compaction too).
+                                                if (env_flag("MAYA_NC_PIN_STABLE") == 1) {
+                                                    static bool said = false;
+                                                    if (mlock(ps[q], bs[q]) != 0 && !said) {
+                                                        said = true;
+                                                        std::fprintf(stderr, "maya-nemochonk: MAYA_NC_PIN_STABLE: mlock of "
+                                                                             "the RAM expert arena failed (RLIMIT_MEMLOCK?)\n");
+                                                    }
+                                                }
+#endif
                                                 if (cudaHostRegister(ps[q], bs[q], cudaHostRegisterPortable) == cudaSuccess) {
                                                     host_registered_.push_back(ps[q]);
                                                 } else {

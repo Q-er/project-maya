@@ -825,11 +825,13 @@ struct convo::impl {
             return;                                                          //  with keep_steered, in RAM)
         }
         kept_conv c;
-        const auto t_aside0 = std::chrono::steady_clock::now();
+        const auto t_aside0   = std::chrono::steady_clock::now();
+        double     t_state_ms = 0.0;
         try {
             c.hist = live;
             c.pics = filter_pics_before(live_pics, (int64_t) live.size());
             be.seq_write(seq, c.state);
+            t_state_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_aside0).count();
             for (const point & p : pts) {
                 kept_point k;
                 k.pos  = p.pos;
@@ -854,9 +856,11 @@ struct convo::impl {
         }
         c.used   = ++tick;
         c.pinned = pinned;
-        say(fmt("maya-nemochonk: slots: set aside a conversation of %zu tokens (%.1f MiB, %zu restore points%s) in %.0f ms",
+        say(fmt("maya-nemochonk: slots: set aside a conversation of %zu tokens (%.1f MiB, %zu restore points%s) in %.0f ms "
+                "(state %.0f ms)",
                 c.hist.size(), mib(c.bytes()), c.pts.size(), c.pinned ? ", kept for its next turn" : "",
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_aside0).count()));
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_aside0).count(),
+                t_state_ms));
         kept_b += c.bytes();
         if (o.keep_lock) { c.lock_mem(); }
         kept.push_back(std::move(c));
