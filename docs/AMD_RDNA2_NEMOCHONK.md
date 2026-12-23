@@ -230,12 +230,13 @@ goes through the disk (PCIe 4.0 NVMe):
 
 | | write to disk | read back | follow-up turn |
 |---|---|---|---|
-| 49K tokens (812 MiB) | 631 ms | 493 ms | 1.4 s (29.9 s read from 0) |
-| 25K tokens (518 MiB) | 321 ms | 247 ms | 1.2 s (14.7 s read from 0) |
+| 49K tokens (812 MiB) | 709 ms | 538 ms | 1.07 s (29.9 s read from 0) |
+| 25K tokens (518 MiB) | 431 ms | 304 ms | 1.0 s (14.7 s read from 0) |
 
-The follow-up turns match the RAM-only run token for token (logprobs within 0.01).
-The write happens while the next conversation is set up, so it adds to that request's
-time to first token; it is still 20x cheaper than reading the conversation again.
+A thread of its own writes the file while the request that caused it goes on (writing
+it in line made those follow-up turns 1.4 s and 1.2 s); a prompt that needs a file still
+being written waits for it. The follow-up turns match the RAM-only run token for token
+(logprobs within 0.01).
 
 ## Tried and not adopted
 

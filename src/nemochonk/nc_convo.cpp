@@ -12,6 +12,8 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <memory>
 #include <system_error>
 #include <utility>
 #if defined(__linux__)
@@ -243,13 +245,24 @@ struct convo::impl {
     std::vector<kept_conv> kept;
     uint64_t               kept_b = 0;
 
+    // a spill file being written by a thread of its own (the request that made it goes on meanwhile)
+    struct spill_job {
+        kept_conv             c;  // its bytes, freed once written
+        std::filesystem::path file;
+        std::string           key;
+        bool                  ok  = false;
+        uint64_t              out = 0;
+        double                ms  = 0.0;
+    };
     // kept conversations written to the spill directory: what they are matched by stays in RAM
     struct spilled_conv {
-        std::vector<int32_t>  hist;
-        std::vector<int64_t>  positions;  // its restore points'
-        uint64_t              used  = 0;
-        uint64_t              bytes = 0;  // the file's
-        std::filesystem::path file;
+        std::vector<int32_t>       hist;
+        std::vector<int64_t>       positions;  // its restore points'
+        uint64_t                   used  = 0;
+        uint64_t                   bytes = 0;  // the file's (an estimate while it is written)
+        std::filesystem::path      file;
+        std::shared_ptr<spill_job> job;   // set while written
+        std::future<void>          done;  // its thread
     };
     std::vector<spilled_conv> spilled;
     uint64_t                  spilled_b = 0;
@@ -481,7 +494,45 @@ struct convo::impl {
             (gone ? fmt(" (%zu old file%s removed)", gone, gone == 1 ? "" : "s") : std::string()));
     }
 
+    // waits for spilled[i]'s file to be written; false: it could not be (the entry is then useless)
+    bool spill_wait(size_t i) {
+        spilled_conv & s = spilled[i];
+        if (!s.job) {
+            return true;
+        }
+        s.done.wait();
+        const bool ok = s.job->ok;
+        if (ok) {
+            spilled_b -= std::min(spilled_b, s.bytes);
+            s.bytes = s.job->out;
+            spilled_b += s.bytes;
+            say(fmt("maya-nemochonk: slots: moved a kept conversation of %zu tokens to disk (%.1f MiB in %.0f ms; "
+                    "%zu there, %.1f MiB)", s.hist.size(), mib(s.bytes), s.job->ms, spilled.size(), mib(spilled_b)));
+        } else {
+            say("maya-nemochonk: slots: could not write a kept conversation to " + s.file.string() +
+                " (it is given up)");
+        }
+        s.job.reset();
+        return ok;
+    }
+
+    // the written files said in the log, the failed ones given up (never waits)
+    void spill_reap() {
+        for (size_t i = 0; i < spilled.size();) {
+            if (spilled[i].job &&
+                spilled[i].done.wait_for(std::chrono::seconds(0)) == std::future_status::ready && !spill_wait(i)) {
+                spill_erase(i);
+                continue;
+            }
+            ++i;
+        }
+    }
+
     void spill_erase(size_t i) {
+        if (spilled[i].job) {
+            spilled[i].done.wait();
+            spilled[i].job.reset();
+        }
         std::error_code ec;
         std::filesystem::remove(spilled[i].file, ec);
         spilled_b -= std::min(spilled_b, spilled[i].bytes);
@@ -497,36 +548,17 @@ struct convo::impl {
         }
     }
 
-    // writes c to a new file of the spill directory (room made by giving up the least recently used files);
-    // false: not written (off, too big, a picture in it, an error: it is then given up)
-    bool spill_write(const kept_conv & c) {
-        if (!spill_on() || !c.pics.empty() || c.hist.empty()) {
-            return false;
-        }
-        const uint64_t need = c.bytes() + 64 + o.key.size() + c.pts.size() * 24;
-        if (need > o.spill_bytes) {
-            return false;
-        }
-        while (!spilled.empty() && spilled_b > o.spill_bytes - need) {
-            size_t lru = 0;
-            for (size_t i = 1; i < spilled.size(); ++i) {
-                lru = spilled[i].used < spilled[lru].used ? i : lru;
-            }
-            say(fmt("maya-nemochonk: slots: gave up a conversation of %zu tokens on disk (%.1f MiB; the least "
-                    "recently used)", spilled[lru].hist.size(), mib(spilled[lru].bytes)));
-            spill_erase(lru);
-        }
-        static uint64_t n_file = 0;
-        const std::filesystem::path f =
-            std::filesystem::u8path(o.spill_dir) / (spill_prefix() + std::to_string(++n_file) + ".bin");
+    // writes c to f (the thread's part: no log, no state of the convo touched); out: the bytes written
+    static bool spill_write_file(const kept_conv & c, const std::filesystem::path & f, const std::string & key,
+                                 uint64_t & out) {
         std::FILE * fp = std::fopen(f.c_str(), "wb");
         if (!fp) {
             return false;
         }
         fast_hash h;
-        bool      ok  = true;
-        uint64_t  out = 0;
-        auto      w   = [&](const void * p, size_t n) {
+        bool      ok = true;
+        out          = 0;
+        auto w       = [&](const void * p, size_t n) {
             if (ok && n > 0) {
                 ok = std::fwrite(p, 1, n, fp) == n;
                 h.add((const uint8_t *) p, n);
@@ -537,8 +569,8 @@ struct convo::impl {
         w(SPILL_MAGIC, 4);
         const uint32_t ver = SPILL_VERSION;
         w(&ver, 4);
-        w64(o.key.size());
-        w(o.key.data(), o.key.size());
+        w64(key.size());
+        w(key.data(), key.size());
         w64(c.hist.size());
         w(c.hist.data(), c.hist.size() * sizeof(int32_t));
         w64(c.state.size());
@@ -564,22 +596,72 @@ struct convo::impl {
         if (!ok) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
-            say("maya-nemochonk: slots: could not write a kept conversation to " + f.string());
+        }
+        return ok;
+    }
+
+    // moves kept[i] to a new file of the spill directory, written by a thread of its own (room made by giving up
+    // the least recently used files); false: not moved (off, too big, a picture in it). kept[i] is left empty
+    // (its bytes no longer counted in kept_b) when true; the caller erases it either way.
+    bool spill_move(size_t i) {
+        kept_conv & c = kept[i];
+        if (!spill_on() || !c.pics.empty() || c.hist.empty()) {
             return false;
         }
-        spilled_conv s;
+        const uint64_t need = c.bytes() + 64 + o.key.size() + c.pts.size() * 24;
+        if (need > o.spill_bytes) {
+            return false;
+        }
+        spill_reap();
+        while (!spilled.empty() && spilled_b > o.spill_bytes - need) {
+            size_t lru = 0;
+            for (size_t k = 1; k < spilled.size(); ++k) {
+                lru = spilled[k].used < spilled[lru].used ? k : lru;
+            }
+            say(fmt("maya-nemochonk: slots: gave up a conversation of %zu tokens on disk (%.1f MiB; the least "
+                    "recently used)", spilled[lru].hist.size(), mib(spilled[lru].bytes)));
+            spill_erase(lru);
+        }
+        static uint64_t n_file = 0;
+        spilled_conv    s;
         s.hist      = c.hist;
         s.positions = kept_positions(c);
         s.used      = c.used;
-        s.bytes     = out;
-        s.file      = f;
-        spilled_b += out;
+        s.bytes     = need;
+        s.file      = std::filesystem::u8path(o.spill_dir) / (spill_prefix() + std::to_string(++n_file) + ".bin");
+        kept_b -= std::min(kept_b, c.bytes());
+        c.unlock_mem();
+        auto job  = std::make_shared<spill_job>();
+        job->c    = std::move(c);
+        job->file = s.file;
+        job->key  = o.key;
+        s.job     = job;
+        try {
+            s.done = std::async(std::launch::async, [job] {
+                const auto t0 = std::chrono::steady_clock::now();
+                job->ok = spill_write_file(job->c, job->file, job->key, job->out);
+                job->c  = kept_conv();  // its RAM back at once
+                job->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            });
+        } catch (const std::exception &) {  // (no thread: written here)
+            const auto t0 = std::chrono::steady_clock::now();
+            job->ok = spill_write_file(job->c, job->file, job->key, job->out);
+            job->c  = kept_conv();
+            job->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            std::promise<void> pr;
+            pr.set_value();
+            s.done = pr.get_future();
+        }
+        spilled_b += s.bytes;
         spilled.push_back(std::move(s));
         return true;
     }
 
     // reads spilled[i] back as c (true), or says why not (false; the file is given up either way by the caller)
     bool spill_read(const spilled_conv & s, kept_conv & c) {
+        if (s.job) {
+            return false;  // (the caller waits for it first)
+        }
         std::FILE * fp = std::fopen(s.file.c_str(), "rb");
         if (!fp) {
             say("maya-nemochonk: slots: could not open " + s.file.string());
@@ -720,13 +802,11 @@ struct convo::impl {
                 }
                 return;
             }
-            const auto t_sp0 = std::chrono::steady_clock::now();
-            if (spill_write(kept[lru])) {
-                say(fmt("maya-nemochonk: slots: moved a kept conversation of %zu tokens (%.1f MiB; the least "
-                        "recently used) to disk in %.0f ms (%zu there, %.1f MiB)",
-                        kept[lru].hist.size(), mib(kept[lru].bytes()),
-                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sp0).count(),
-                        spilled.size(), mib(spilled_b)));
+            const size_t   lru_tok = kept[lru].hist.size();
+            const uint64_t lru_b   = kept[lru].bytes();
+            if (spill_move(lru)) {
+                say(fmt("maya-nemochonk: slots: moving a kept conversation of %zu tokens (%.1f MiB; the least "
+                        "recently used) to disk", lru_tok, mib(lru_b)));
             } else {
                 say(fmt("maya-nemochonk: slots: gave up a kept conversation of %zu tokens (%.1f MiB; the least "
                         "recently used)", kept[lru].hist.size(), mib(kept[lru].bytes())));
@@ -839,6 +919,7 @@ struct convo::impl {
         plan_prot.clear();
         written_n = 0;
         get_seq();
+        spill_reap();
         for (point & p : pts) {
             p.prot = false;  // (the last prompt's; plan() marks this one's)
         }
@@ -876,7 +957,7 @@ struct convo::impl {
             if (sbest != SIZE_MAX) {
                 const auto t_rd0 = std::chrono::steady_clock::now();
                 kept_conv  c;
-                const bool got = spill_read(spilled[sbest], c);
+                const bool got = spill_wait(sbest) && spill_read(spilled[sbest], c);
                 const uint64_t fb = spilled[sbest].bytes;
                 spill_erase(sbest);
                 if (got) {
