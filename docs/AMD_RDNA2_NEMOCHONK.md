@@ -20,7 +20,8 @@ export MAYA_NC_DP4A_STAGE=1 MAYA_NC_PIN_RAM=1 MAYA_NC_BATCH_MAX=4096 \
        MAYA_NC_STEERED_GRAPH=1 MAYA_NC_MTP_VOCAB=16384
 ```
 
-`MAYA_NC_PIN_RAM=1` page-locks the ~36 GB RAM expert arena, which adds up to
+On this card, also set the stock `MAYA_NC_KV_VRAM_CTX` to the context length (see
+"The KV cache: streamed or all in VRAM"). `MAYA_NC_PIN_RAM=1` page-locks the ~36 GB RAM expert arena, which adds up to
 100 s to the load. `MAYA_NC_BATCH_MAX=8192` gives prompts about 5% more speed, but
 it costs ~470 VRAM experts and 3-10% decode speed, so 4096 is the better default.
 
@@ -186,6 +187,25 @@ What the numbers show:
   the drafts are kept.
 - **The GPU part.** With the CPU batch replaced by zeros (outputs wrong, timing only),
   a one-row step takes 18.1 ms. That is the GPU's own part, wait included.
+
+### The KV cache: streamed or all in VRAM
+
+At a 131072-token context, stock streams the KV cache (`kv: auto/stream 32768`): the
+newest 32768 positions stay in VRAM, the rest lives in pinned RAM, and the sparse
+attention reads the selected older keys over PCIe. That saves 0.84 GiB of VRAM for
+~270 expert slots. On a 98K-token context, a decode trace shows what it costs: the
+sparse attention takes 2.67 ms per token instead of 0.65 ms at 3K. The stock switch
+`MAYA_NC_KV_VRAM_CTX=131072` (or `--kv-streaming off`) keeps the whole cache in VRAM:
+
+| `MAYA_NC_KV_VRAM_CTX` | VRAM experts | decode 3K | decode 98K | decode 98K, drafts | prompt 98K |
+|---|---:|---:|---:|---:|---:|
+| 32768 (stock's auto pick) | 2496 | 50.3 tok/s | 48.1 tok/s | 66.0 tok/s | 1549 tok/s |
+| 65536 | 2408 | 50.7 tok/s | 50.7 tok/s | | 1575 tok/s |
+| 131072 (no streaming) | 2234 | 50.6 tok/s | 52.3 tok/s | 71.3 tok/s | 1554 tok/s |
+
+The 262 experts that leave VRAM are the coldest ones, so short contexts lose nothing
+measurable, and long ones gain 8-9%. Plain decode gives the same tokens in all three
+settings (200 tokens at 3K and at 98K). Session parking takes the same time either way.
 
 ## Session parking with several clients
 
