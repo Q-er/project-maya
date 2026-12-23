@@ -22,6 +22,11 @@
 //   only: set_steer gives every kept conversation up when the steering changes, so the kept ones always match
 //   the live setting. With keep_shared_copy, a kept conversation that a prompt only shares a start with is taken
 //   back as a copy and stays kept.
+//   THE SPILL DIRECTORY (spill_dir, spill_bytes). A kept conversation the RAM limits give up is written to a file
+//   there instead (its history and point positions stay in RAM, to be matched); a prompt it reaches further than
+//   the live and the kept ones reads it back and deletes the file. The files hold at most spill_bytes together,
+//   the least recently used given up first; they belong to this process alone (named by its pid: files of other
+//   pids are removed at the start, ours at the end) and are given up with the kept ones when the steering changes.
 //   THE FILE. save() writes the live and the kept conversations (the most recently used first, within file_bytes) to
 //   `file` under a temporary name, then renames it; load() reads them back as kept ones. Its layout (STATE.md section
 //   4): a header with the identity `key` (engine version, model file, K/V type, MTP), then one record per
@@ -56,6 +61,8 @@ struct convo_options {
                                           // steering gives every kept one up, and the file never holds them)
     bool     keep_lock     = false;       // kept conversations' bytes are locked in RAM (mlock): taking one back
                                           // never waits for swap
+    std::string spill_dir;                // where kept conversations the RAM limits give up go ("": nowhere)
+    uint64_t spill_bytes   = 0;           // what those files may hold together (0: none)
     std::string file;                     // the kept conversations' file ("" : none)
     std::string key;                      // the identity a file must carry
     uint64_t file_bytes    = UINT64_MAX;  // the most the file may hold

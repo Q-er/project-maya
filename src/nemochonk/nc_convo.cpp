@@ -15,7 +15,9 @@
 #include <system_error>
 #include <utility>
 #if defined(__linux__)
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace nc {
@@ -105,6 +107,34 @@ struct reader {
         left -= (size_t) n;
         return at;
     }
+};
+
+// The spill files' check: a 4-lane 64-bit multiply-rotate hash (several GB/s; the files are this process's own,
+// so it guards against a damaged disk, not against a forger).
+struct fast_hash {
+    uint64_t h[4] = {0x9E3779B97F4A7C15ull, 0xC2B2AE3D27D4EB4Full, 0x165667B19E3779F9ull, 0x27D4EB2F165667C5ull};
+    uint64_t n    = 0;
+    static uint64_t mix(uint64_t a, uint64_t w) {
+        a ^= w * 0x87C37B91114253D5ull;
+        a = (a << 31) | (a >> 33);
+        return a * 0x4CF5AD432745937Full;
+    }
+    void add(const uint8_t * p, size_t len) {
+        n += len;
+        size_t i = 0;
+        for (; i + 32 <= len; i += 32) {
+            uint64_t w[4];
+            std::memcpy(w, p + i, 32);
+            h[0] = mix(h[0], w[0]);
+            h[1] = mix(h[1], w[1]);
+            h[2] = mix(h[2], w[2]);
+            h[3] = mix(h[3], w[3]);
+        }
+        for (; i < len; ++i) {
+            h[0] = mix(h[0], (uint64_t) p[i] + 0x100u);
+        }
+    }
+    uint64_t value() const { return mix(mix(mix(mix(h[0], h[1]), h[2]), h[3]), n); }
 };
 
 }  // namespace
@@ -212,6 +242,17 @@ struct convo::impl {
 
     std::vector<kept_conv> kept;
     uint64_t               kept_b = 0;
+
+    // kept conversations written to the spill directory: what they are matched by stays in RAM
+    struct spilled_conv {
+        std::vector<int32_t>  hist;
+        std::vector<int64_t>  positions;  // its restore points'
+        uint64_t              used  = 0;
+        uint64_t              bytes = 0;  // the file's
+        std::filesystem::path file;
+    };
+    std::vector<spilled_conv> spilled;
+    uint64_t                  spilled_b = 0;
     // the steering setting the live and kept conversations were read with (set_steer); 0 = none
     uint32_t steer_key  = 0;
     bool     steer_seen = false;
@@ -219,7 +260,9 @@ struct convo::impl {
     impl(backend & b, const convo_options & opt, log_fn l) : be(b), o(opt), log(std::move(l)) {
         io       = be.state_io();
         fallback = std::max<uint64_t>(1, be.memory().state_per_seq);
+        spill_start();
     }
+    ~impl() { spill_clear(); }
 
     void say(const std::string & s) {
         if (log) {
@@ -402,6 +445,242 @@ struct convo::impl {
         return v;
     }
 
+    // --- the spill directory -----------------------------------------------------------------------------------
+    static constexpr char     SPILL_MAGIC[4] = {'N', 'C', 'S', 'P'};
+    static constexpr uint32_t SPILL_VERSION  = 1;
+
+    bool spill_on() const { return io && !o.spill_dir.empty() && o.spill_bytes > 0; }
+
+    static std::string spill_prefix() {
+#if defined(__linux__)
+        return fmt("maya-nc-spill-%ld-", (long) getpid());
+#else
+        return "maya-nc-spill-0-";
+#endif
+    }
+
+    // the directory made; files another process left there (killed, never cleaned up) removed
+    void spill_start() {
+        if (!spill_on()) {
+            return;
+        }
+        std::error_code ec;
+        const std::filesystem::path d = std::filesystem::u8path(o.spill_dir);
+        std::filesystem::create_directories(d, ec);
+        size_t gone = 0;
+        const std::string mine = spill_prefix();
+        for (const auto & e : std::filesystem::directory_iterator(d, ec)) {
+            const std::string n = e.path().filename().string();
+            if (n.rfind("maya-nc-spill-", 0) == 0 && n.rfind(mine, 0) != 0 && n.size() > 4 &&
+                n.compare(n.size() - 4, 4, ".bin") == 0) {
+                std::error_code ec2;
+                gone += std::filesystem::remove(e.path(), ec2) ? 1 : 0;
+            }
+        }
+        say(fmt("maya-nemochonk: slots: spill directory %s, up to %.0f MiB", o.spill_dir.c_str(), mib(o.spill_bytes)) +
+            (gone ? fmt(" (%zu old file%s removed)", gone, gone == 1 ? "" : "s") : std::string()));
+    }
+
+    void spill_erase(size_t i) {
+        std::error_code ec;
+        std::filesystem::remove(spilled[i].file, ec);
+        spilled_b -= std::min(spilled_b, spilled[i].bytes);
+        spilled.erase(spilled.begin() + (ptrdiff_t) i);
+    }
+
+    void spill_clear() {
+        try {
+            while (!spilled.empty()) {
+                spill_erase(spilled.size() - 1);
+            }
+        } catch (...) {
+        }
+    }
+
+    // writes c to a new file of the spill directory (room made by giving up the least recently used files);
+    // false: not written (off, too big, a picture in it, an error: it is then given up)
+    bool spill_write(const kept_conv & c) {
+        if (!spill_on() || !c.pics.empty() || c.hist.empty()) {
+            return false;
+        }
+        const uint64_t need = c.bytes() + 64 + o.key.size() + c.pts.size() * 24;
+        if (need > o.spill_bytes) {
+            return false;
+        }
+        while (!spilled.empty() && spilled_b > o.spill_bytes - need) {
+            size_t lru = 0;
+            for (size_t i = 1; i < spilled.size(); ++i) {
+                lru = spilled[i].used < spilled[lru].used ? i : lru;
+            }
+            say(fmt("maya-nemochonk: slots: gave up a conversation of %zu tokens on disk (%.1f MiB; the least "
+                    "recently used)", spilled[lru].hist.size(), mib(spilled[lru].bytes)));
+            spill_erase(lru);
+        }
+        static uint64_t n_file = 0;
+        const std::filesystem::path f =
+            std::filesystem::u8path(o.spill_dir) / (spill_prefix() + std::to_string(++n_file) + ".bin");
+        std::FILE * fp = std::fopen(f.c_str(), "wb");
+        if (!fp) {
+            return false;
+        }
+        fast_hash h;
+        bool      ok  = true;
+        uint64_t  out = 0;
+        auto      w   = [&](const void * p, size_t n) {
+            if (ok && n > 0) {
+                ok = std::fwrite(p, 1, n, fp) == n;
+                h.add((const uint8_t *) p, n);
+                out += n;
+            }
+        };
+        auto w64 = [&](uint64_t v) { w(&v, 8); };
+        w(SPILL_MAGIC, 4);
+        const uint32_t ver = SPILL_VERSION;
+        w(&ver, 4);
+        w64(o.key.size());
+        w(o.key.data(), o.key.size());
+        w64(c.hist.size());
+        w(c.hist.data(), c.hist.size() * sizeof(int32_t));
+        w64(c.state.size());
+        w(c.state.data(), c.state.size());
+        w64(c.pts.size());
+        for (const kept_point & k : c.pts) {
+            w64((uint64_t) k.pos);
+            w64(k.root ? 1 : 0);
+            w64(k.bytes.size());
+            w(k.bytes.data(), k.bytes.size());
+        }
+        const uint64_t hv = h.value();
+        ok = ok && std::fwrite(&hv, 1, 8, fp) == 8;
+        out += 8;
+        ok = std::fflush(fp) == 0 && ok;
+#if defined(__linux__)
+        // on disk, then out of the page cache: a spilled conversation is cold, and its pages would push the
+        // engine's own memory out
+        ok = ok && fdatasync(fileno(fp)) == 0;
+        (void) posix_fadvise(fileno(fp), 0, 0, POSIX_FADV_DONTNEED);
+#endif
+        ok = std::fclose(fp) == 0 && ok;
+        if (!ok) {
+            std::error_code ec;
+            std::filesystem::remove(f, ec);
+            say("maya-nemochonk: slots: could not write a kept conversation to " + f.string());
+            return false;
+        }
+        spilled_conv s;
+        s.hist      = c.hist;
+        s.positions = kept_positions(c);
+        s.used      = c.used;
+        s.bytes     = out;
+        s.file      = f;
+        spilled_b += out;
+        spilled.push_back(std::move(s));
+        return true;
+    }
+
+    // reads spilled[i] back as c (true), or says why not (false; the file is given up either way by the caller)
+    bool spill_read(const spilled_conv & s, kept_conv & c) {
+        std::FILE * fp = std::fopen(s.file.c_str(), "rb");
+        if (!fp) {
+            say("maya-nemochonk: slots: could not open " + s.file.string());
+            return false;
+        }
+        fast_hash h;
+        bool      ok = true;
+        auto      r  = [&](void * p, size_t n) {
+            if (ok && n > 0) {
+                ok = std::fread(p, 1, n, fp) == n;
+                if (ok) {
+                    h.add((const uint8_t *) p, n);
+                }
+            }
+        };
+        auto r64 = [&]() {
+            uint64_t v = 0;
+            r(&v, 8);
+            return v;
+        };
+        const char * why = nullptr;
+        char         mg[4] = {0, 0, 0, 0};
+        uint32_t     ver   = 0;
+        r(mg, 4);
+        r(&ver, 4);
+        if (!ok || std::memcmp(mg, SPILL_MAGIC, 4) != 0 || ver != SPILL_VERSION) {
+            why = "not a spill file of this layout";
+        }
+        if (!why) {
+            const uint64_t kl = r64();
+            std::string    key(kl < 4096 ? (size_t) kl : 0, '\0');
+            r(key.data(), key.size());
+            if (!ok || kl >= 4096 || key != o.key) {
+                why = "another engine's or settings'";
+            }
+        }
+        if (!why) {
+            const uint64_t nh = r64();
+            if (!ok || nh != s.hist.size()) {
+                why = "a history of a wrong length";
+            } else {
+                c.hist.resize((size_t) nh);
+                r(c.hist.data(), c.hist.size() * sizeof(int32_t));
+                if (ok && c.hist != s.hist) {
+                    why = "another history";
+                }
+            }
+        }
+        if (!why) {
+            const uint64_t sl = r64();
+            if (!ok || sl > s.bytes) {
+                why = "a state of a wrong length";
+            } else {
+                c.state.resize((size_t) sl);
+                r(c.state.data(), c.state.size());
+            }
+        }
+        if (!why) {
+            const uint64_t np = r64();
+            if (!ok || np != s.positions.size()) {
+                why = "another number of restore points";
+            }
+            for (uint64_t k = 0; !why && k < np; ++k) {
+                kept_point kp;
+                kp.pos               = (int64_t) r64();
+                kp.root              = r64() != 0;
+                const uint64_t bl    = r64();
+                if (!ok || bl > s.bytes || kp.pos <= 0 || kp.pos > (int64_t) c.hist.size()) {
+                    why = "a restore point of a wrong length or position";
+                    break;
+                }
+                kp.bytes.resize((size_t) bl);
+                r(kp.bytes.data(), kp.bytes.size());
+                c.pts.push_back(std::move(kp));
+            }
+        }
+        if (!why) {
+            const uint64_t want = h.value();
+            uint64_t       hv   = 0;
+            ok = ok && std::fread(&hv, 1, 8, fp) == 8;
+            if (!ok || hv != want) {
+                why = "damaged (its hash)";
+            }
+        }
+        if (!why && !ok) {
+            why = "cut short";
+        }
+#if defined(__linux__)
+        (void) posix_fadvise(fileno(fp), 0, 0, POSIX_FADV_DONTNEED);
+#endif
+        std::fclose(fp);
+        if (why) {
+            say(std::string("maya-nemochonk: slots: a conversation on disk is not read: ") + why);
+            c = kept_conv();
+            return false;
+        }
+        c.used   = ++tick;
+        c.pinned = false;
+        return true;
+    }
+
     // --- conversations set aside -------------------------------------------------------------------------------
     void kept_erase(size_t i) {
         kept_b -= std::min(kept_b, kept[i].bytes());
@@ -441,8 +720,17 @@ struct convo::impl {
                 }
                 return;
             }
-            say(fmt("maya-nemochonk: slots: gave up a kept conversation of %zu tokens (%.1f MiB; the least recently "
-                    "used)", kept[lru].hist.size(), mib(kept[lru].bytes())));
+            const auto t_sp0 = std::chrono::steady_clock::now();
+            if (spill_write(kept[lru])) {
+                say(fmt("maya-nemochonk: slots: moved a kept conversation of %zu tokens (%.1f MiB; the least "
+                        "recently used) to disk in %.0f ms (%zu there, %.1f MiB)",
+                        kept[lru].hist.size(), mib(kept[lru].bytes()),
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sp0).count(),
+                        spilled.size(), mib(spilled_b)));
+            } else {
+                say(fmt("maya-nemochonk: slots: gave up a kept conversation of %zu tokens (%.1f MiB; the least "
+                        "recently used)", kept[lru].hist.size(), mib(kept[lru].bytes())));
+            }
             kept_erase(lru);
             if (newest != SIZE_MAX && lru < newest) {
                 --newest;
@@ -572,6 +860,36 @@ struct convo::impl {
                     r_best = r;
                 }
             }
+            // one on disk that goes further still: read back into the kept list (its file deleted), then taken
+            // back from there as a kept one would be
+            size_t  sbest = SIZE_MAX;
+            int64_t r_s   = r_best;
+            for (size_t i = 0; i < spilled.size(); ++i) {
+                int64_t       at = -1;
+                const int64_t r  = reach(spilled[i].hist, spilled[i].positions, ids, &at,
+                                         picture_reuse_cap(std::vector<picture_mark>(), pics));
+                if (r > r_s) {
+                    sbest = i;
+                    r_s   = r;
+                }
+            }
+            if (sbest != SIZE_MAX) {
+                const auto t_rd0 = std::chrono::steady_clock::now();
+                kept_conv  c;
+                const bool got = spill_read(spilled[sbest], c);
+                const uint64_t fb = spilled[sbest].bytes;
+                spill_erase(sbest);
+                if (got) {
+                    say(fmt("maya-nemochonk: slots: read a conversation of %zu tokens (%.1f MiB) from disk in %.0f ms",
+                            c.hist.size(), mib(fb),
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_rd0)
+                                .count()));
+                    kept_b += c.bytes();
+                    kept.push_back(std::move(c));
+                    best   = kept.size() - 1;
+                    r_best = r_s;
+                }
+            }
         }
         const bool keep_on = io && (o.keep_max > 0 || pinned);
         if (best != SIZE_MAX) {
@@ -600,6 +918,7 @@ struct convo::impl {
             }
             if (copy) {
                 kept_b += c.bytes();
+                if (o.keep_lock) { c.lock_mem(); }  // (read from disk: not locked yet)
                 kept.push_back(std::move(c));
             } else {
                 c.unlock_mem();
@@ -1076,10 +1395,11 @@ void convo::set_steer(uint32_t key) {
     if (!P.steer_seen) {
         P.steer_seen = true;
         P.steer_key  = key;
-        if (key != 0 && !P.kept.empty()) {  // (the file keeps no record of a conversation's setting)
+        if (key != 0 && (!P.kept.empty() || !P.spilled.empty())) {  // (the file keeps no record of a setting)
             while (!P.kept.empty()) {
                 P.kept_erase(P.kept.size() - 1);
             }
+            P.spill_clear();
             P.say("maya-nemochonk: slots: a steered request: the conversations read from the file are given up");
         }
         return;
@@ -1087,12 +1407,13 @@ void convo::set_steer(uint32_t key) {
     if (key == P.steer_key) {
         return;
     }
-    const size_t n = P.kept.size();
+    const size_t n = P.kept.size() + P.spilled.size();
     P.steer_key    = key;
     P.drop();
     while (!P.kept.empty()) {
         P.kept_erase(P.kept.size() - 1);
     }
+    P.spill_clear();
     if (n > 0) {
         P.say("maya-nemochonk: slots: the steering setting changed: gave up " + std::to_string(n) +
               " kept conversation(s) and the live one");

@@ -1468,6 +1468,8 @@ struct serve_session::impl {
         c.keep_steered  = o.keep_steered;
         c.keep_shared_copy = o.keep_shared_copy;
         c.keep_lock     = o.keep_lock;
+        c.spill_dir     = o.keep_spill_dir;
+        c.spill_bytes   = o.keep_spill_bytes;
         c.file          = keep_file ? o.keep_file : std::string();
         c.key           = keep_file ? o.keep_key : std::string();
         c.file_bytes    = o.keep_file_bytes;

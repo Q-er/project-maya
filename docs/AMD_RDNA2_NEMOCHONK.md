@@ -199,6 +199,7 @@ the GPU:
 |---|---|---|
 | `MAYA_NC_SLOT_STEERED` | Steered conversations (a control vector or another steering setting on) are parked too. Stock never parks them. They stay in RAM only and are never written to the slot file, which does not record the setting; a change of the setting already gives every parked conversation up. | `SLOT_KEEP` |
 | `MAYA_NC_SLOT_SHARED_COPY` | A parked conversation that a new prompt shares only a start with (e.g. the same system prompt), and would cut by `MAYA_NC_SLOT_MIN` tokens or more, is taken back as a copy and stays parked. Stock takes it back as a move, so the new conversation overwrites it and its next turn reads from 0. The copy is read straight from the parked bytes, not duplicated first. | `SLOT_KEEP` |
+| `MAYA_NC_SLOT_SPILL_DIR=D`, `MAYA_NC_SLOT_SPILL_MIB=N` | A parked conversation that the RAM limits (`SLOT_CAP`, `SLOT_MIB`) give up is written to a file in D instead (at most N MiB of files together, the least recently used given up first). Its history and restore-point positions stay in RAM for matching; a prompt that it reaches further than the live and the parked ones reads it back and deletes the file. Files are written with `fdatasync` and dropped from the page cache, so they do not push the engine's memory out. They belong to one process (named by its pid; files of other pids are removed at the start, its own at the end) and are given up when the steering setting changes, as the RAM ones are. | `SLOT_KEEP`, a fast SSD |
 | `MAYA_NC_SLOT_LOCK` | Parked conversations are locked in RAM (`mlock`, best effort). A parked conversation is cold memory, so under memory pressure the kernel swaps it out first, and taking it back then waits for swap. On this box (37 GB pinned, small swap) one take-back of a 49K-token conversation took 131 s instead of ~0.1 s. The locked bytes count against `MAYA_NC_SLOT_MIB`. | `SLOT_KEEP` |
 
 Four interleaved chat conversations of 16K-51K tokens (same system prompt), three
@@ -220,6 +221,21 @@ conversation holds 0.42-0.83 GiB at 16K-51K tokens (KV rows and 8 restore points
 `MAYA_NC_SLOT_MIB` should leave room in RAM next to the pinned expert arena. The
 answers match unparked runs as closely as two unparked runs match each other (the
 hot-cache CPU/GPU split varies between runs).
+
+With several agents on one server, more conversations are often in flight than fit in
+RAM next to the expert arena, and every conversation the RAM limits give up is read
+from 0 at its next turn. `MAYA_NC_SLOT_SPILL_DIR` moves it to the SSD instead. Three
+conversations of 49K, 25K and 26K tokens, `MAYA_NC_SLOT_CAP=1` so that every switch
+goes through the disk (PCIe 4.0 NVMe):
+
+| | write to disk | read back | follow-up turn |
+|---|---|---|---|
+| 49K tokens (812 MiB) | 631 ms | 493 ms | 1.4 s (29.9 s read from 0) |
+| 25K tokens (518 MiB) | 321 ms | 247 ms | 1.2 s (14.7 s read from 0) |
+
+The follow-up turns match the RAM-only run token for token (logprobs within 0.01).
+The write happens while the next conversation is set up, so it adds to that request's
+time to first token; it is still 20x cheaper than reading the conversation again.
 
 ## Tried and not adopted
 

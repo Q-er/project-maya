@@ -124,6 +124,9 @@ struct serve_options {
                                                  // (MAYA_NC_SLOT_STEERED)
     bool                 keep_lock      = false;  // kept conversations are locked in RAM, never swapped out
                                                  // (MAYA_NC_SLOT_LOCK)
+    std::string          keep_spill_dir;         // where kept conversations the RAM limits give up are written
+                                                 // (MAYA_NC_SLOT_SPILL_DIR; "": they are given up)
+    uint64_t             keep_spill_bytes = 0;   // what those files may hold together (MAYA_NC_SLOT_SPILL_MIB)
     std::string          keep_file;              // where they are written at the end and read at the start ("": none)
     std::string          keep_key;               // the identity that file must carry (engine, model, settings)
     uint64_t             keep_file_bytes = UINT64_MAX;  // the most that file may hold
