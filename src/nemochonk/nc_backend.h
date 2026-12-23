@@ -342,6 +342,17 @@ class backend {
         (void) n;
         throw error("this backend does not read a restore point from bytes");
     }
+    // rp_write, then rp_free. A backend that holds the point as bytes may move them into an empty out.
+    virtual void rp_write_free(int32_t rp, std::vector<uint8_t> & out) {
+        rp_write(rp, out);
+        rp_free(rp);
+    }
+    // rp_read from bytes the caller gives up (left empty). A backend may keep the buffer instead of copying it.
+    virtual restore_point rp_read_take(std::vector<uint8_t> && bytes) {
+        const restore_point r = rp_read(bytes.data(), bytes.size());
+        std::vector<uint8_t>().swap(bytes);
+        return r;
+    }
 
     // What a restore point taken at length `pos` will hold, for a caller that makes room before it asks for one
     // (append_options::snap_at takes the points inside the call). Default: the uncuttable part.

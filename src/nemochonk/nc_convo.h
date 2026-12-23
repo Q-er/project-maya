@@ -54,6 +54,8 @@ struct convo_options {
                                           // keep_min or more) is taken back as a copy and stays kept
     bool     keep_steered  = false;       // steered conversations are set aside too (RAM only: a change of the
                                           // steering gives every kept one up, and the file never holds them)
+    bool     keep_lock     = false;       // kept conversations' bytes are locked in RAM (mlock): taking one back
+                                          // never waits for swap
     std::string file;                     // the kept conversations' file ("" : none)
     std::string key;                      // the identity a file must carry
     uint64_t file_bytes    = UINT64_MAX;  // the most the file may hold

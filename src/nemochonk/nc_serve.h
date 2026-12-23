@@ -122,6 +122,8 @@ struct serve_options {
                                                    // taken back as a copy (MAYA_NC_SLOT_SHARED_COPY)
     bool                 keep_steered   = false;  // steered conversations are set aside too, in RAM only
                                                  // (MAYA_NC_SLOT_STEERED)
+    bool                 keep_lock      = false;  // kept conversations are locked in RAM, never swapped out
+                                                 // (MAYA_NC_SLOT_LOCK)
     std::string          keep_file;              // where they are written at the end and read at the start ("": none)
     std::string          keep_key;               // the identity that file must carry (engine, model, settings)
     uint64_t             keep_file_bytes = UINT64_MAX;  // the most that file may hold

@@ -198,7 +198,8 @@ the GPU:
 | Switch | What it does | Needs |
 |---|---|---|
 | `MAYA_NC_SLOT_STEERED` | Steered conversations (a control vector or another steering setting on) are parked too. Stock never parks them. They stay in RAM only and are never written to the slot file, which does not record the setting; a change of the setting already gives every parked conversation up. | `SLOT_KEEP` |
-| `MAYA_NC_SLOT_SHARED_COPY` | A parked conversation that a new prompt shares only a start with (e.g. the same system prompt), and would cut by `MAYA_NC_SLOT_MIN` tokens or more, is taken back as a copy and stays parked. Stock takes it back as a move, so the new conversation overwrites it and its next turn reads from 0. | `SLOT_KEEP` |
+| `MAYA_NC_SLOT_SHARED_COPY` | A parked conversation that a new prompt shares only a start with (e.g. the same system prompt), and would cut by `MAYA_NC_SLOT_MIN` tokens or more, is taken back as a copy and stays parked. Stock takes it back as a move, so the new conversation overwrites it and its next turn reads from 0. The copy is read straight from the parked bytes, not duplicated first. | `SLOT_KEEP` |
+| `MAYA_NC_SLOT_LOCK` | Parked conversations are locked in RAM (`mlock`, best effort). A parked conversation is cold memory, so under memory pressure the kernel swaps it out first, and taking it back then waits for swap. On this box (37 GB pinned, small swap) one take-back of a 49K-token conversation took 131 s instead of ~0.1 s. The locked bytes count against `MAYA_NC_SLOT_MIB`. | `SLOT_KEEP` |
 
 Four interleaved chat conversations of 16K-51K tokens (same system prompt), three
 rounds of greedy 48-token answers, every request steered, `MAYA_NC_SLOT_CAP=4`:
@@ -209,7 +210,12 @@ rounds of greedy 48-token answers, every request steered, `MAYA_NC_SLOT_CAP=4`:
 | + `SLOT_STEERED=1` | 1.9-2.3 s, but one conversation was overwritten (24.7 s) | 146 s |
 | + `SLOT_SHARED_COPY=1` | 1.6-2.1 s | 123 s |
 
-Parking and taking back a conversation costs ~0.7-1.0 s at 35K-51K tokens. A parked
+Parking and taking back a conversation used to cost ~0.7-1.0 s at 35K-51K tokens. The
+restore points (~50 MB of GDP state each) now move between the conversation and the
+backend instead of being copied, and the state is written without a zero-filled
+buffer first: a 49K-token conversation is set aside in ~200 ms (was 114-397 ms) and
+taken back in ~63 ms (was 59-477 ms), a 25K one in ~113 ms and ~44 ms. The log lines
+`slots: set aside ...` and `slots: took back ...` give the time. A parked
 conversation holds 0.42-0.83 GiB at 16K-51K tokens (KV rows and 8 restore points), so
 `MAYA_NC_SLOT_MIB` should leave room in RAM next to the pinned expert arena. The
 answers match unparked runs as closely as two unparked runs match each other (the

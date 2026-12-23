@@ -26995,6 +26995,30 @@ class cuda_backend final : public backend {
         if (it == rps_.end()) { throw error(strf_("no restore point %d", rp)); }
         out.insert(out.end(), it->second.bytes.begin(), it->second.bytes.end());
     }
+    void rp_write_free(int32_t rp, std::vector<uint8_t> & out) override {
+        const auto it = rps_.find(rp);
+        if (it == rps_.end()) { throw error(strf_("no restore point %d", rp)); }
+        if (out.empty()) {
+            out.swap(it->second.bytes);
+        } else {
+            out.insert(out.end(), it->second.bytes.begin(), it->second.bytes.end());
+        }
+        rps_.erase(it);
+    }
+    restore_point rp_read_take(std::vector<uint8_t> && bytes) override {
+        const int64_t pos = validate_fixed(bytes.data(), bytes.size());
+        if (pos <= 0 || pos > n_ctx_) {
+            throw error(strf_("restore point: at %lld inputs; the context holds %lld",
+                              (long long) pos, (long long) n_ctx_));
+        }
+        const int32_t id = next_rp_++;
+        RpData & d = rps_[id];
+        d.pos = pos;
+        const uint64_t n = bytes.size();
+        d.bytes = std::move(bytes);
+        bytes.clear();
+        return restore_point{id, pos, n};
+    }
     restore_point rp_read(const uint8_t * data, size_t n) override {
         if (!data && n) { throw error("restore point: no data"); }
         const int64_t pos = validate_fixed(data, n);
@@ -29010,31 +29034,31 @@ class cuda_backend final : public backend {
                 cudaSetDevice(devs_[(size_t) kv.di].runtime);
                 u64((uint64_t) kb);
                 if (kb > 0) {
-                    const size_t p = out.size();
-                    out.resize(p + kb);
                     if (kv_stream_on_) {
-                        std::memcpy(out.data() + p, kv.h_k, kb);
+                        out.insert(out.end(), kv.h_k, kv.h_k + kb);
                     } else {
+                        const size_t p = out.size();
+                        out.resize(p + kb);
                         NCCK(cudaMemcpy(out.data() + p, kv.k, kb, cudaMemcpyDeviceToHost));
                     }
                 }
                 u64((uint64_t) vb);
                 if (vb > 0) {
-                    const size_t p = out.size();
-                    out.resize(p + vb);
                     if (kv_stream_on_) {
-                        std::memcpy(out.data() + p, kv.h_v, vb);
+                        out.insert(out.end(), kv.h_v, kv.h_v + vb);
                     } else {
+                        const size_t p = out.size();
+                        out.resize(p + vb);
                         NCCK(cudaMemcpy(out.data() + p, kv.v, vb, cudaMemcpyDeviceToHost));
                     }
                 }
                 u64((uint64_t) ib);
                 if (ib > 0) {
-                    const size_t p = out.size();
-                    out.resize(p + ib);
                     if (kv_idx_host_) {
-                        std::memcpy(out.data() + p, kv.h_idx_k, ib);
+                        out.insert(out.end(), kv.h_idx_k, kv.h_idx_k + ib);
                     } else {
+                        const size_t p = out.size();
+                        out.resize(p + ib);
                         NCCK(cudaMemcpy(out.data() + p, kv.idx_k, ib, cudaMemcpyDeviceToHost));
                     }
                 }

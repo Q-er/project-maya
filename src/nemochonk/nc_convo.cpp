@@ -2,6 +2,7 @@
 //
 // The conversation state of the protocol loop: see nc_convo.h. The file layout is docs/qwen4moe/STATE.md section 4.
 
+#include <chrono>
 #include "nc_convo.h"
 
 #include <algorithm>
@@ -13,6 +14,9 @@
 #include <fstream>
 #include <system_error>
 #include <utility>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 namespace nc {
 
@@ -146,6 +150,38 @@ struct convo::impl {
         std::vector<kept_point>   pts;
         uint64_t                  used   = 0;
         bool                      pinned = false;
+        bool                      locked = false;  // keep_lock: state and points are mlock'ed
+
+        // keep_lock: the bytes stay in RAM (a kept conversation is cold memory the kernel would swap out first,
+        // and taking it back would then read it from swap). Best effort: a refused lock leaves it swappable.
+        void lock_mem() {
+#if defined(__linux__)
+            if (locked) { return; }
+            bool ok = state.empty() || mlock(state.data(), state.size()) == 0;
+            for (const kept_point & k : pts) {
+                ok = (k.bytes.empty() || mlock(k.bytes.data(), k.bytes.size()) == 0) && ok;
+            }
+            locked = true;
+            if (!ok) {
+                static bool said = false;
+                if (!said) {
+                    said = true;
+                    std::fprintf(stderr, "maya-nemochonk: slots: could not lock a kept conversation in RAM "
+                                         "(RLIMIT_MEMLOCK?); it stays swappable\n");
+                }
+            }
+#endif
+        }
+        void unlock_mem() {
+#if defined(__linux__)
+            if (!locked) { return; }
+            if (!state.empty()) { (void) munlock(state.data(), state.size()); }
+            for (const kept_point & k : pts) {
+                if (!k.bytes.empty()) { (void) munlock(k.bytes.data(), k.bytes.size()); }
+            }
+            locked = false;
+#endif
+        }
 
         uint64_t bytes() const {
             uint64_t b = state.size() + hist.size() * sizeof(int32_t);
@@ -369,6 +405,7 @@ struct convo::impl {
     // --- conversations set aside -------------------------------------------------------------------------------
     void kept_erase(size_t i) {
         kept_b -= std::min(kept_b, kept[i].bytes());
+        kept[i].unlock_mem();
         kept.erase(kept.begin() + (ptrdiff_t) i);
     }
 
@@ -420,6 +457,7 @@ struct convo::impl {
             return;                                                          //  with keep_steered, in RAM)
         }
         kept_conv c;
+        const auto t_aside0 = std::chrono::steady_clock::now();
         try {
             c.hist = live;
             c.pics = filter_pics_before(live_pics, (int64_t) live.size());
@@ -428,8 +466,16 @@ struct convo::impl {
                 kept_point k;
                 k.pos  = p.pos;
                 k.root = p.root;
-                be.rp_write(p.id, k.bytes);
+                if (move) {
+                    be.rp_write_free(p.id, k.bytes);  // the live points go anyway: their bytes move, no copy
+                } else {
+                    be.rp_write(p.id, k.bytes);
+                }
                 c.pts.push_back(std::move(k));
+            }
+            if (move) {
+                pts.clear();
+                pts_bytes = 0;
             }
         } catch (const std::exception & e) {
             say(std::string("maya-nemochonk: slots: could not set a conversation aside: ") + e.what());
@@ -440,9 +486,11 @@ struct convo::impl {
         }
         c.used   = ++tick;
         c.pinned = pinned;
-        say(fmt("maya-nemochonk: slots: set aside a conversation of %zu tokens (%.1f MiB, %zu restore points%s)",
-                c.hist.size(), mib(c.bytes()), c.pts.size(), c.pinned ? ", kept for its next turn" : ""));
+        say(fmt("maya-nemochonk: slots: set aside a conversation of %zu tokens (%.1f MiB, %zu restore points%s) in %.0f ms",
+                c.hist.size(), mib(c.bytes()), c.pts.size(), c.pinned ? ", kept for its next turn" : "",
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_aside0).count()));
         kept_b += c.bytes();
+        if (o.keep_lock) { c.lock_mem(); }
         kept.push_back(std::move(c));
         kept_limit(kept.size() - 1);
         if (move) {
@@ -457,7 +505,8 @@ struct convo::impl {
     // The live sequence becomes c (taken out of the list by the caller, or a copy of a kept one that stays kept:
     // copy, said in the log). Throws after cleaning up: the live
     // sequence is then empty.
-    void take_back(kept_conv c, bool copy = false) {
+    void take_back(kept_conv & c, bool copy = false) {
+        const auto t_back0 = std::chrono::steady_clock::now();
         free_all_points();
         try {
             be.seq_read(get_seq(), c.state.data(), c.state.size());
@@ -466,8 +515,12 @@ struct convo::impl {
             }
             live = c.hist;
             live_pics = filter_pics_before(c.pics, (int64_t) live.size());
-            for (const kept_point & k : c.pts) {
-                const restore_point rp = be.rp_read(k.bytes.data(), k.bytes.size());
+            if (!copy) {
+                c.unlock_mem();  // its point bytes may move into the backend below
+            }
+            for (kept_point & k : c.pts) {
+                const restore_point rp = copy ? be.rp_read(k.bytes.data(), k.bytes.size())
+                                              : be.rp_read_take(std::move(k.bytes));
                 if (rp.pos > (int64_t) live.size()) {
                     be.rp_free(rp.id);
                     throw error("a restore point past its conversation");
@@ -485,8 +538,9 @@ struct convo::impl {
             throw;
         }
         pinned = false;
-        say(fmt("maya-nemochonk: slots: took back a conversation of %zu tokens (%zu restore points%s)", live.size(),
-                pts.size(), copy ? ", a copy: it stays kept" : ""));
+        say(fmt("maya-nemochonk: slots: took back a conversation of %zu tokens (%zu restore points%s) in %.0f ms",
+                live.size(), pts.size(), copy ? ", a copy: it stays kept" : "",
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_back0).count()));
     }
 
     // --- the prompt path ---------------------------------------------------------------------------------------
@@ -525,14 +579,11 @@ struct convo::impl {
             // conversations that share a system prompt do) is taken back as a copy with keep_shared_copy: it stays
             // kept for its own next turn instead of being overwritten by this one
             const bool copy = o.keep_shared_copy && (int64_t) kept[best].hist.size() - r_best >= o.keep_min;
-            kept_conv  c;
-            if (copy) {
-                c = kept[best];
-            } else {
-                c = std::move(kept[best]);
-                kept_b -= std::min(kept_b, c.bytes());
-                kept.erase(kept.begin() + (ptrdiff_t) best);
-            }
+            // out of the list while the live one is set aside; a copy goes back in after it was read (take_back
+            // copies the bytes into the backend), so it is never copied as a whole
+            kept_conv c = std::move(kept[best]);
+            kept_b -= std::min(kept_b, c.bytes());
+            kept.erase(kept.begin() + (ptrdiff_t) best);
             if (keep_on && ((int64_t) live.size() >= o.keep_min || pinned)) {
                 set_aside(true);
             } else {
@@ -543,9 +594,15 @@ struct convo::impl {
                 pinned = false;
             }
             try {
-                take_back(std::move(c), copy);
+                take_back(c, copy);
             } catch (const std::exception & e) {
                 say(std::string("maya-nemochonk: slots: a kept conversation was refused (read from 0): ") + e.what());
+            }
+            if (copy) {
+                kept_b += c.bytes();
+                kept.push_back(std::move(c));
+            } else {
+                c.unlock_mem();
             }
             r_live = reach(live, live_positions(), ids, &at_live, picture_reuse_cap(live_pics, pics));
             kept_limit(SIZE_MAX);  // (the file's reading may have kept more)
@@ -968,6 +1025,7 @@ struct convo::impl {
             c.used   = (uint64_t) (n_rec - i);
             c.pinned = false;
             kept_b += c.bytes();
+            if (o.keep_lock) { c.lock_mem(); }
             kept.push_back(std::move(c));
             ++taken;
         }

@@ -1133,6 +1133,7 @@ int run(int argc, char ** argv) {
     const int64_t  file_mib = env_i64_alias("MAYA_NC_SLOT_FILE_MIB", "MAYA_Q4_SLOT_FILE_MIB", 1, INT64_C(1) << 40, 16384);
     const bool     keep_steered = env_i64("MAYA_NC_SLOT_STEERED", 0, 1, 0) == 1;
     const bool     keep_shared_copy = env_i64("MAYA_NC_SLOT_SHARED_COPY", 0, 1, 0) == 1;
+    const bool     keep_lock = env_i64("MAYA_NC_SLOT_LOCK", 0, 1, 0) == 1;
     const int64_t  watchdog = env_i64("MAYA_Q4_WATCHDOG_S", 0, 7 * 86400, 1800);
     const char *   file_env = env_str_alias("MAYA_NC_SLOT_FILE", "MAYA_Q4_SLOT_FILE");
     const std::string keep_file = file_env ? std::string(file_env) : a.model + ".ncslots";
@@ -1165,6 +1166,7 @@ int run(int argc, char ** argv) {
     so.keep_min = keep_min;
     so.keep_steered = keep_steered;
     so.keep_shared_copy = keep_shared_copy;
+    so.keep_lock = keep_lock;
     if (keep_on) {
         so.keep_file = keep_file;
         so.keep_file_bytes = (uint64_t) file_mib << 20;
@@ -1201,9 +1203,9 @@ int run(int argc, char ** argv) {
     if (keep_on) {
         say(strf("maya-nemochonk: env MAYA_NC_SLOT_KEEP=1 MAYA_NC_SLOT_CAP=%d MAYA_NC_SLOT_MIN=%lld "
                  "MAYA_NC_SLOT_MIB=%lld MAYA_NC_SLOT_FILE=%s MAYA_NC_SLOT_FILE_MIB=%lld MAYA_NC_SLOT_STEERED=%d "
-                 "MAYA_NC_SLOT_SHARED_COPY=%d (state_io=%d)",
+                 "MAYA_NC_SLOT_SHARED_COPY=%d MAYA_NC_SLOT_LOCK=%d (state_io=%d)",
                  keep_cap, (long long) keep_min, (long long) keep_mib, keep_file.c_str(),
-                 (long long) file_mib, keep_steered ? 1 : 0, keep_shared_copy ? 1 : 0,
+                 (long long) file_mib, keep_steered ? 1 : 0, keep_shared_copy ? 1 : 0, keep_lock ? 1 : 0,
                  be->state_io() ? 1 : 0));
     }
     try {
