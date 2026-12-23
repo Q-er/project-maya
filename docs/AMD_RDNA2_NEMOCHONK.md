@@ -197,7 +197,7 @@ the GPU:
 
 | Switch | What it does | Needs |
 |---|---|---|
-| `MAYA_NC_SLOT_STEERED` | Steered conversations (a control vector or another steering setting on) are parked too. Stock never parks them. They stay in RAM only and are never written to the slot file, which does not record the setting; a change of the setting already gives every parked conversation up. | `SLOT_KEEP` |
+| `MAYA_NC_SLOT_STEERED` | Steered conversations (a control vector or another steering setting on) are parked too. Stock never parks them. They are never written to the slot file, which does not record the setting; a change of the setting already gives every parked conversation up (in RAM and in the spill directory). | `SLOT_KEEP` |
 | `MAYA_NC_SLOT_SHARED_COPY` | A parked conversation that a new prompt shares only a start with (e.g. the same system prompt), and would cut by `MAYA_NC_SLOT_MIN` tokens or more, is taken back as a copy and stays parked. Stock takes it back as a move, so the new conversation overwrites it and its next turn reads from 0. The copy is read straight from the parked bytes, not duplicated first. | `SLOT_KEEP` |
 | `MAYA_NC_SLOT_SPILL_DIR=D`, `MAYA_NC_SLOT_SPILL_MIB=N` | A parked conversation that the RAM limits (`SLOT_CAP`, `SLOT_MIB`) give up is written to a file in D instead (at most N MiB of files together, the least recently used given up first). Its history and restore-point positions stay in RAM for matching; a prompt that it reaches further than the live and the parked ones reads it back and deletes the file. Files are written with `fdatasync` and dropped from the page cache, so they do not push the engine's memory out. They belong to one process (named by its pid; files of other pids are removed at the start, its own at the end) and are given up when the steering setting changes, as the RAM ones are. | `SLOT_KEEP`, a fast SSD |
 | `MAYA_NC_SLOT_LOCK` | Parked conversations are locked in RAM (`mlock`, best effort). A parked conversation is cold memory, so under memory pressure the kernel swaps it out first, and taking it back then waits for swap. On this box (37 GB pinned, small swap) one take-back of a 49K-token conversation took 131 s instead of ~0.1 s. The locked bytes count against `MAYA_NC_SLOT_MIB`. | `SLOT_KEEP` |
@@ -240,6 +240,10 @@ being written waits for it. The follow-up turns match the RAM-only run token for
 
 ## Tried and not adopted
 
+- A sharper draft distribution for sampled requests (draws from q^(1/t), renormalized;
+  exact for any t, since the verify accepts with min(1, p / q) for that q): at
+  temperature 1.0, 16 seeds x 2 prompts, t = 0.8 and 0.6 kept 63.5% and 63.6% of the
+  MTP drafts against 64.6% for t = 1, and decode did not get faster.
 - WY matrices of the next GDP wave on a second stream: the state kernel slowed from
   ~180 to ~260 us next to it, under 1% gain.
 - Swap DMA in both PCIe directions at once on two streams: within the noise.
