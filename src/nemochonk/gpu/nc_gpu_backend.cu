@@ -3844,7 +3844,8 @@ void gemv_q8_0_output_fused_kernel(const int4 * __restrict__ Wq, const __half * 
                                    nc_sumexp_t * __restrict__ part_sum,
                                    const int4 * __restrict__ Xq = nullptr, const __half * __restrict__ Xd = nullptr,
                                    const int32_t * __restrict__ Xid = nullptr,
-                                   const int32_t * __restrict__ Xn = nullptr) {
+                                   const int32_t * __restrict__ Xn = nullptr,
+                                   float * __restrict__ Lout = nullptr) {
     __shared__ int4    sm_xq4[256];
     __shared__ float   sm_xd[128];
     __shared__ float   s_val[8];
@@ -3905,7 +3906,11 @@ void gemv_q8_0_output_fused_kernel(const int4 * __restrict__ Wq, const __half * 
             }
         }
         const float y0 = nc_warp_sum(acc);
-        if (lane == 0) { upd(y0, ext ? Xid[row - n_out] : row); }
+        if (lane == 0) {
+            const int32_t id = ext ? Xid[row - n_out] : row;
+            upd(y0, id);
+            if (Lout) { Lout[id] = y0; }  // the row's logit at its id (the draft's sampled path)
+        }
     }
     if (lane == 0) {
         s_val[warp] = bv;
@@ -3935,6 +3940,13 @@ void gemv_q8_0_output_fused_kernel(const int4 * __restrict__ Wq, const __half * 
         part_max[blockIdx.x] = fv;
         part_id[blockIdx.x]  = fi;
         if constexpr (ONLINE_SUMEXP) { part_sum[blockIdx.x] = (nc_sumexp_t) fs; }
+    }
+}
+
+// MAYA_NC_MTP_VOCAB: the logits outside the draft head's subset (finite, so the nucleus pass takes them as ~0).
+__global__ void mtpv_fill_logits_kernel(float * __restrict__ logits, int n, float v) {
+    for (int i = (int) (blockIdx.x * blockDim.x + threadIdx.x); i < n; i += (int) (gridDim.x * blockDim.x)) {
+        logits[i] = v;
     }
 }
 
@@ -35434,19 +35446,26 @@ class cuda_backend final : public backend {
 #endif
     }
 
-    // MAYA_NC_MTP_VOCAB's draft head on h (one row): id and confidence into w.id_scalar / w.ptop_scalar.
-    void mtpv_head(Workspace & w, const float * h, cudaStream_t s) {
+    // MAYA_NC_MTP_VOCAB's draft head on h (one row): id and confidence into w.id_scalar / w.ptop_scalar; with
+    // full_logits also the row into w.logits, -1e30 outside the subset (a sampled draft then draws from the subset:
+    // its q, so the verify's min(1, p / q) stays exact).
+    void mtpv_head(Workspace & w, const float * h, cudaStream_t s, bool full_logits = false) {
 #if defined(MAYA_USE_HIP)
         const int nv     = (int) m_.hp.n_vocab;
         const int parts  = std::min(256, std::max(1, (nv + 255) / 256));
         const int qparts = std::min(parts, std::max(1, w.n_sm * 4));
+        float * lout = full_logits ? w.logits : nullptr;
+        if (lout && mtpv_base_ < nv) {
+            mtpv_fill_logits_kernel<<<256, 256, 0, s>>>(lout, nv, -1.0e30f);
+        }
         if (mtpv_base_ < nv) {
             gemv_q8_0_output_fused_kernel<true, true, true><<<qparts, 256, 0, s>>>(
                 mtp_output_.q8_q, mtp_output_.q8_d, h, (int) mtpv_base_, (int) E_, w.part_max, w.part_id, w.part_sum,
-                mtpv_q_, mtpv_d_, mtpv_id_d_, mtpv_n_d_);
+                mtpv_q_, mtpv_d_, mtpv_id_d_, mtpv_n_d_, lout);
         } else {
             gemv_q8_0_output_fused_kernel<true, true><<<qparts, 256, 0, s>>>(
-                mtp_output_.q8_q, mtp_output_.q8_d, h, nv, (int) E_, w.part_max, w.part_id, w.part_sum);
+                mtp_output_.q8_q, mtp_output_.q8_d, h, nv, (int) E_, w.part_max, w.part_id, w.part_sum,
+                nullptr, nullptr, nullptr, nullptr, lout);
         }
         logits_online_final_tree_kernel<<<1, 256, 0, s>>>(w.part_max, w.part_id, w.part_sum, qparts, w.id_scalar,
                                                           w.ptop_scalar);
@@ -35465,7 +35484,7 @@ class cuda_backend final : public backend {
         Workspace & w = d.ws;
         const int64_t pos0 = st.mtp_kv.n;
         const cudaStream_t st0 = mtp_stream0();
-        const bool use_mtpv = mtpv_base_ > 0 && want_logits && want_top && !want_full_logits && mtpv_init() == 1;
+        const bool use_mtpv = mtpv_base_ > 0 && want_logits && want_top && mtpv_init() == 1;
         if (use_mtpv) {
             cudaSetDevice(d.runtime);
             mtpv_flush(d.stream);  // synchronous: done before anything below reads the cache
@@ -35559,7 +35578,7 @@ class cuda_backend final : public backend {
                 NCCK(cudaMemcpyAsync(st.draft_h, last_h_src, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, sst));
             }
             if (want_logits && use_mtpv) {
-                mtpv_head(w, last_h_src, sst);
+                mtpv_head(w, last_h_src, sst, want_full_logits);
             } else if (want_logits) {
 #if defined(MAYA_USE_HIP)
                 if (want_top && !want_full_logits && bf16_gemv_mode_ > 0 && !w.integrated &&
@@ -35784,7 +35803,7 @@ class cuda_backend final : public backend {
                 NCCK(cudaMemcpyAsync(st.draft_h, last_h_src, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, st0));
             }
             if (want_logits && use_mtpv && best_out && p_top_out) {
-                mtpv_head(w, last_h_src, st0);
+                mtpv_head(w, last_h_src, st0, want_full_logits);
                 int32_t bid = -1;
                 float   pt  = 0.0f;
                 NCCK(cudaMemcpyAsync(&bid, w.id_scalar, sizeof(int32_t), cudaMemcpyDeviceToHost, st0));
