@@ -2,7 +2,7 @@
 
 These environment switches speed up NemoChonk (Mistral 5 Nano 95B-A7B MXFP4) on a
 16 GB AMD GPU without WMMA, where most experts live in system RAM. Each switch is
-off by default and is turned on with `=1`. With all of them off the engine behaves
+off by default and is turned on with `=1` (`MAYA_NC_MTP_VOCAB` takes a row count). With all of them off the engine behaves
 as stock. They were written for and measured on one machine only: RX 6800 XT
 (gfx1030, 16 GB, PCIe 4.0 x16), i5-12400F, 62 GB RAM, 131072 context with KV
 streaming, `--reserve-gb 0.25`. On other GPUs they are untested.
@@ -17,7 +17,7 @@ export MAYA_NC_DP4A_STAGE=1 MAYA_NC_PIN_RAM=1 MAYA_NC_BATCH_MAX=4096 \
        MAYA_NC_KV_PROMPT_COPY=1 MAYA_NC_WS_POOLED=1 MAYA_NC_VISION_SCRATCH=1 \
        MAYA_NC_EXP_PROMOTE=1 MAYA_NC_PROMOTE_DMA=1 MAYA_NC_PROMOTE_ASYNC=1 \
        MAYA_NC_PCIE_KEEPALIVE=1 MAYA_NC_ROUTER_PAIR=1 MAYA_NC_SHEXP_UP_PAIR=1 \
-       MAYA_NC_STEERED_GRAPH=1
+       MAYA_NC_STEERED_GRAPH=1 MAYA_NC_MTP_VOCAB=16384
 ```
 
 `MAYA_NC_PIN_RAM=1` page-locks the ~36 GB RAM expert arena, which adds up to
@@ -66,6 +66,7 @@ Run-to-run differences in the CPU/GPU expert split alone are ~0.002 KL.
 | `MAYA_NC_ROUTER_PAIR` | A one-token MoE step runs its FP32 router GEMV and Q8_0 latent-down GEMV (same input) in one launch: 44.6 -> 32.1 us per MoE layer, decode -1.5% per token. | | bit-identical |
 | `MAYA_NC_SHEXP_UP_PAIR` | A one-token MoE step runs the shared expert's Q8_0 up GEMV and the VRAM experts' MXFP4 up projections (independent) in one launch: 144.0 -> 137.1 us per MoE layer, decode -0.5% per token. | | bit-identical |
 | `MAYA_NC_STEERED_GRAPH` | A steered decode or verify step (`set_steer`: a direction projected out of every layer) runs through the CPU-MoE layer graphs instead of ungraphed. The two projections per layer sit where `run_layer` has them. Graph keys carry the flag, and `set_steer` / `clear_steer` drop the graphs. Steered steps: 1 row 23.3 -> 22.4 ms, 2 rows 32.5 -> 30.6 ms; agent-like bench (below) 49.97 -> 51.27 tok/s. | steering on | greedy logprobs within run-to-run noise |
+| `MAYA_NC_MTP_VOCAB=N` | The greedy MTP draft head scores token ids below N plus the ids the inputs have held, instead of all 262144 rows of the shared Q8_0 LM head. Those ids are gathered into a VRAM cache of `MAYA_NC_MTP_VOCAB_CACHE` rows (default 16384, ~51 MiB), oldest first out, and filled at the next draft. A fused GEMV + online softmax computes the head; a tree reduction replaces the one-thread final pass (66 us). Draft head 1.67 ms -> ~0.15 ms per MTP step. Four 300-token runs each: drafting time 1878 -> 865 ms (code and Chinese prose), decode sum -5.3%; German/English prose, 48K context and code -3.5 to -6.8%, sum -4.9%. MTP drafts kept 83-85% with N = 8192, 16384 or 32768 (84-87% without). A value at or above the vocabulary size keeps the whole head (fused kernel only). | MTP drafting, Q8_0 head in VRAM, one GPU | drafts only; the verify reads the full head, outputs within run-to-run noise |
 | `MAYA_NC_PCIE_KEEPALIVE` | Each decode or verify step starts one wave on a side stream that reads a host-mapped word every ~4 us, which removes the extra launch wait described below. The step parks the wave when it returns, because `hipFree`, `hipHostFree` and device syncs wait for every stream. Decode 3-5% faster: 800 tokens 15.55 -> 15.0 s, 400 tokens after 16K 8.16 -> 7.81 s, serve with MTP 47.6 -> 49.6 tok/s. | single GPU | identical (the wave writes nothing) |
 
 `--mtp` also loads the `nemochonk-mtp` drafter files made for the merbanan engine.
@@ -240,9 +241,19 @@ hot-cache CPU/GPU split varies between runs).
   -8% on a 20 us kernel.
 - The decode expert slot sum folded into the kernel that waits for the CPU experts
   (one launch fewer per MoE layer): identical tokens, but no measurable gain.
-- A draft-only LM head over the first N token ids for MTP (the verify step keeps the
-  output exact): the ids are not ordered by frequency here (12% of a German/English
-  prompt lies above 64K, 2.6% above 128K), so it would save only ~2-3%.
+- A draft-only LM head over the first N token ids alone: the ids are not ordered by
+  frequency here (of generated tokens 8.7% lie above 64K, 1.8% above 128K). Adding the
+  ids the context holds fixes that: 96-100% of generated prose tokens and 73% of code
+  tokens are already in the context, ~90% of code with ids below 16K added. That is
+  `MAYA_NC_MTP_VOCAB`.
+- Part of the routed RAM experts of a decode step computed on the GPU, their weights
+  streamed over PCIe, so that CPU and GPU split the RAM bandwidth. Two variants were
+  built: GPU copy kernels on a side stream, and SDMA copies started by the host after
+  the routing. Both gave identical tokens and no net gain. Reading host memory
+  concurrently with the CPU expert batch, the DMA reached only ~15 GB/s (24 GB/s
+  alone) and slowed the CPU batch by ~35% (39 GB/s alone). Copy kernels next to the
+  mixer also slowed the main stream by ~100 us per layer. At one row the GPU path
+  already takes as long as the CPU batch.
 - Clocks are not the limit: during decode the GPU runs at ~2430 MHz shader, 1941 MHz
   fabric and 1000 MHz memory clock, with the memory controllers ~96% busy.
 - The decode shared-expert down GEMV in one launch with the VRAM experts' down
