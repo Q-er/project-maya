@@ -387,21 +387,76 @@ class MockEngine:
             yield t
 
 
+PRIORITY_DEFAULT = 5
+PRIORITY_MIN = 0
+PRIORITY_MAX = 100
+PRIORITY_NAMES = {
+    "low": 1, "background": 1, "afk": 1,
+    "normal": 5, "default": 5,
+    "high": 10, "interactive": 10,
+    "urgent": 20,
+}
+
+
+def parse_priority(raw) -> int:
+    """Parse an X-Maya-Priority header value (integer or alias) into [PRIORITY_MIN, PRIORITY_MAX]."""
+    if raw is None or isinstance(raw, bool):
+        return PRIORITY_DEFAULT
+    if isinstance(raw, int):
+        return max(PRIORITY_MIN, min(PRIORITY_MAX, raw))
+    s = str(raw).strip().lower()
+    if not s:
+        return PRIORITY_DEFAULT
+    if s in PRIORITY_NAMES:
+        return PRIORITY_NAMES[s]
+    try:
+        return max(PRIORITY_MIN, min(PRIORITY_MAX, int(s)))
+    except ValueError:
+        return PRIORITY_DEFAULT
+
+
+def request_priority(sampling) -> int:
+    """Priority stored on a request dict (from X-Maya-Priority), or PRIORITY_DEFAULT."""
+    return parse_priority((sampling or {}).get("_priority"))
+
+
+def priority_preempt_on() -> bool:
+    """MAYA_PRIORITY_PREEMPT: when on (default 1), a strictly higher-priority waiter pauses a lower-priority
+    runner (via PAUSE keep) so interactive sessions do not wait behind long background turns."""
+    v = (os.environ.get("MAYA_PRIORITY_PREEMPT", "1") or "1").strip().lower()
+    return v not in ("0", "false", "off", "no")
+
+
 class FairLock:
-    """The service's FIFO: waiters get the engine in the order they asked (threading.Lock promises no order), and the
-    holder can see that someone is waiting (`waiting()`, the fair slices).  acquire/release/with as threading.Lock.
+    """The service's priority-aware FIFO: equal-priority waiters get the engine in arrival order, while higher
+    `priority` requests (X-Maya-Priority) queue ahead of lower-priority ones and can preempt a running lower-priority
+    request via claim_preempt() + PAUSE keep.  acquire/release/with as threading.Lock.
 
     With an engine that runs several conversations at once (READY ... multi=<n>) it has n places: a request takes
     one (`units=1`), and what needs the engine to itself - an image encode, a context reload, an update - takes them
-    all (the default, and `with`).  Places go in arrival order: a waiter for all of them holds back the ones behind
-    it, so it is not starved."""
+    all (the default, and `with`).  Places go in priority/arrival order: a waiter for all of them holds back the ones
+    behind it, so it is not starved."""
 
     def __init__(self, capacity: int = 1):
         self._cv = threading.Condition(threading.Lock())
-        self._queue: collections.deque = collections.deque()   # [token, units]
+        self._queue: collections.deque = collections.deque()   # [token, units, asked_at, yielded, priority]
         self.capacity = max(1, int(capacity))
         self._used = 0
         self._yields = 0                                       # runners that decided to give their place up (claim_yield)
+
+    def _insert(self, me, after_equal: bool = True):
+        """Insert `me` into `_queue` ordered by descending priority (FIFO within equal priority when after_equal)."""
+        prio = me[4]
+        if not self._queue or (self._queue[-1][4] >= prio if after_equal else self._queue[-1][4] > prio):
+            self._queue.append(me)
+            return
+        idx = 0
+        for e in self._queue:
+            if (e[4] >= prio) if after_equal else (e[4] > prio):
+                idx += 1
+            else:
+                break
+        self._queue.insert(idx, me)
 
     def set_capacity(self, n: int):
         with self._cv:
@@ -418,7 +473,8 @@ class FairLock:
     def _units(self, units):
         return self.capacity if units is None else max(1, min(int(units), self.capacity))
 
-    def acquire(self, blocking: bool = True, timeout: float = -1, units: int | None = None) -> bool:
+    def acquire(self, blocking: bool = True, timeout: float = -1, units: int | None = None,
+                priority: int = PRIORITY_DEFAULT) -> bool:
         k = self._units(units)
         with self._cv:
             if not self._queue and self._used + k <= self.capacity:
@@ -426,19 +482,32 @@ class FairLock:
                 return True
             if not blocking:
                 return False
-        me = self.enqueue(units)
+        me = self.enqueue(units, priority=priority)
         if self.wait_turn(me, timeout):
             return True
         self.leave(me)
         return False
 
-    def enqueue(self, units: int | None = None) -> object:
+    def enqueue(self, units: int | None = None, priority: int = PRIORITY_DEFAULT) -> object:
         """A place in line (wait_turn waits for it, leave gives it up): a waiter that wakes up now and then (to send
         a heartbeat) keeps its place."""
-        me = [object(), self._units(units), time.monotonic(), False]    # (token, units, asked at: the queue watchdog's age, queued again by a fair slice)
+        p = parse_priority(priority)
+        # (token, units, asked at: the queue watchdog's age, queued again by a fair slice, priority)
+        me = [object(), self._units(units), time.monotonic(), False, p]
         with self._cv:
-            self._queue.append(me)
+            self._insert(me, after_equal=True)
+            self._cv.notify_all()
         return me
+
+    def claim_preempt(self, priority: int = PRIORITY_DEFAULT) -> bool:
+        """True when a strictly higher-priority request is waiting and no free place or pending yield covers it."""
+        p = parse_priority(priority)
+        with self._cv:
+            need = sum(min(e[1], self.capacity) for e in self._queue if e[4] > p)
+            if need - (self.capacity - self._used) - self._yields > 0:
+                self._yields += 1
+                return True
+            return False
 
     def claim_yield(self, slice_s: float) -> bool:
         """The fair slices' decision, made one runner at a time: True when this runner should give its place up now,
@@ -461,13 +530,16 @@ class FairLock:
         with self._cv:
             self._yields = max(0, self._yields - 1)
 
-    def yield_place(self, units: int | None = 1) -> object:
-        """A runner's place given up, and a place in line behind whoever waits now, in one step (the claim ends with it:
-        the free place is counted from here)."""
+    def yield_place(self, units: int | None = 1, priority: int = PRIORITY_DEFAULT,
+                    preempted: bool = False) -> object:
+        """A runner's place given up, and a place in line in one step (the claim ends with it: the free place is
+        counted from here).  A preempted runner goes ahead of equal-priority waiters so it resumes as soon as
+        higher-priority work finishes; a fair-sliced runner goes behind equal-priority waiters."""
         k = self._units(units)
-        me = [object(), k, time.monotonic(), True]
+        p = parse_priority(priority)
+        me = [object(), k, time.monotonic(), True, p]
         with self._cv:
-            self._queue.append(me)
+            self._insert(me, after_equal=not preempted)
             self._used -= min(k, self._used)
             self._yields = max(0, self._yields - 1)
             self._cv.notify_all()
@@ -5168,7 +5240,7 @@ class Service:
         return now
 
     @contextlib.contextmanager
-    def _turn(self, hold, cancel=None, units=1):
+    def _turn(self, hold, cancel=None, units=1, priority=PRIORITY_DEFAULT):
         """The engine's turn for one request: the FIFO, given back at the end unless a fair slice already did.  The
         place is taken (and given up) inside the try: an exception while waiting - a FIFO that throws instead of
         waiting - left it in the line for ever, and every request behind it waited for a turn nothing would take."""
@@ -5177,10 +5249,10 @@ class Service:
             if hold[0]:
                 pass                                    # (the turn taken already: _queue_wait's, with keep-alives)
             elif cancel is None:
-                self.fifo.acquire(units=units)
+                self.fifo.acquire(units=units, priority=priority)
                 hold[0] = True
             else:
-                place = self.fifo.enqueue(units=units)
+                place = self.fifo.enqueue(units=units, priority=priority)
                 while not cancel.is_set():
                     if self.fifo.wait_turn(place, timeout=0.05):
                         hold[0] = True
@@ -5193,7 +5265,7 @@ class Service:
                 hold[0] = False
                 self.fifo.release(units=units)
 
-    def _queue_wait(self, hold, cancel, units=1) -> Iterator[tuple[str, object]]:
+    def _queue_wait(self, hold, cancel, units=1, priority=PRIORITY_DEFAULT) -> Iterator[tuple[str, object]]:
         """A request's wait in the FIFO for its first turn, as ("ping", None) every QUEUE_PING_S - the streams write
         them as SSE comments (": keep-alive"), which every client's parser ignores (#483: a request queued behind a
         long answer sent nothing at all, and a client with a stream-idle timeout gave up on a turn that was only
@@ -5202,7 +5274,7 @@ class Service:
         if cancel is None:                              # (no way to leave the line: _turn waits as before)
             return
         every = queue_ping_seconds()
-        place = self.fifo.enqueue(units=units)
+        place = self.fifo.enqueue(units=units, priority=priority)
         try:
             last = time.monotonic()
             while not cancel.is_set():
@@ -5557,7 +5629,8 @@ class Service:
             if getattr(act, "storm", False):
                 self.loop_guard_storms += 1
 
-    def _sliced(self, ids, max_new, sampling, cancel, emb, hold, stat, guard=None) -> Iterator[int | None]:
+    def _sliced(self, ids, max_new, sampling, cancel, emb, hold, stat, guard=None,
+                priority=PRIORITY_DEFAULT) -> Iterator[int | None]:
         """engine.generate(), in fair slices (MAYA_FAIR_SLICE_S): once this answer has been decoding that long and
         another request waits for the engine, the engine stops here, the FIFO goes to the next request and this one
         queues behind it.  Back in turn, it goes on with prompt + what it already wrote as the new prompt: the
@@ -5603,7 +5676,7 @@ class Service:
             smp_call, n_call = guard.sampling(smp, len(produced), left) if guard is not None else (smp, left)
             gen = self.engine.generate(cur, n_call, smp_call, cancel, embeddings=emb) if emb else \
                 self.engine.generate(cur, n_call, smp_call, cancel)
-            slice_s, t0, cut, pausing, claimed = fair_slice_seconds(), None, False, False, False
+            slice_s, t0, cut, pausing, claimed, preempted_cut = fair_slice_seconds(), None, False, False, False, False
             act, got, closed, closed_soft = None, 0, False, True   # loop guard; call tokens; budget close; soft vs hard
             try:
                 for t in gen:
@@ -5650,18 +5723,22 @@ class Service:
                         break                           # (gen.close(): STOP + drain, still holding the FIFO)
                     if t0 is None:
                         t0 = time.monotonic()
-                    if slice_s > 0 and not pausing and not emb and not self.stopping and len(produced) < max_new \
-                            and self.fifo.waiting() and time.monotonic() - t0 >= slice_s \
-                            and self.fifo.claim_yield(slice_s):     # (one runner a waiter, not every runner)
-                        claimed = True
-                        if getattr(self.engine, "can_pause", False):
-                            # PAUSE: the engine keeps the state with what it wrote; the tokens it still writes
-                            # before its DONE go to the client as usual, so the next prompt continues that state
-                            self.engine.pause(keep=len(cur) == len(ids))   # its first slice
-                            pausing = True
-                        else:
-                            cut = True
-                            break
+                    if not pausing and not emb and not self.stopping and len(produced) < max_new \
+                            and self.fifo.waiting():
+                        want_preempt = priority_preempt_on() and self.fifo.claim_preempt(priority)
+                        want_slice = (not want_preempt) and slice_s > 0 and time.monotonic() - t0 >= slice_s \
+                            and self.fifo.claim_yield(slice_s)      # (one runner a waiter, not every runner)
+                        if want_preempt or want_slice:
+                            claimed = True
+                            preempted_cut = want_preempt
+                            if getattr(self.engine, "can_pause", False):
+                                # PAUSE: the engine keeps the state with what it wrote; the tokens it still writes
+                                # before its DONE go to the client as usual, so the next prompt continues that state
+                                self.engine.pause(keep=preempted_cut or len(cur) == len(ids))
+                                pausing = True
+                            else:
+                                cut = True
+                                break
                 if pausing:
                     done = getattr(self.engine, "last", None)
                     cut = len(produced) < max_new and (done is last0 or (done or {}).get("finish") == "cancel")
@@ -5743,10 +5820,14 @@ class Service:
                 self.status["busy"] = self.active > 0
                 self.status["queued"] += 1
             waiting = self.fifo.waiting()
-            place = self.fifo.yield_place(units=1)      # in line, and the place free, in one step: behind whoever waits now
+            place = self.fifo.yield_place(units=1, priority=priority, preempted=preempted_cut)
             hold[0] = False
-            print(f"[maya] fair slice: {len(produced)} tokens written, the engine goes to the next request "
-                  f"({waiting} waiting); this one continues after it", flush=True)
+            if preempted_cut:
+                print(f"[maya] priority preempt (prio {priority}): {len(produced)} tokens written, yielding to a "
+                      f"higher-priority request ({waiting} waiting); this one continues after it", flush=True)
+            else:
+                print(f"[maya] fair slice: {len(produced)} tokens written, the engine goes to the next request "
+                      f"({waiting} waiting); this one continues after it", flush=True)
             try:
                 while not self.fifo.wait_turn(place, timeout=0.1):
                     if cancel.is_set() or self.stopping:
@@ -5890,10 +5971,11 @@ class Service:
             self.status["queued"] += 1
             queued = True                               # counted as waiting until its turn comes (below, or in finally)
         hold = [False, False]                           # holds the FIFO (fair slices let go of it); counts as active
+        prio = request_priority(sampling)
         asked = time.monotonic()
         try:
-            yield from self._queue_wait(hold, cancel)   # (#483: keep-alives while queued; the turn taken there)
-            with self._turn(hold, cancel):
+            yield from self._queue_wait(hold, cancel, priority=prio)   # (#483: keep-alives while queued; the turn taken there)
+            with self._turn(hold, cancel, priority=prio):
                 with self.status_lock:
                     self.status["queued"] -= 1
                     queued = False
@@ -6034,7 +6116,8 @@ class Service:
                                                          storms=self._qwen4moe_guard()) \
                             if guard_on else None       # (serve/loop_guard.py; a fresh one for a run again; leaves tool calls alone)
                         guards[:] = [guard] if guard is not None else []
-                        sliced, got = self._sliced(prompt, left, sampling, cancel, emb, hold, stat, guard), 0
+                        sliced, got = self._sliced(prompt, left, sampling, cancel, emb, hold, stat, guard,
+                                                   priority=prio), 0
                         try:
                             for t in sliced:
                                 got += t is not None
@@ -7628,10 +7711,14 @@ def make_handler(svc: Service):
             if allow:
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
                 asked = self.headers.get("Access-Control-Request-Headers")
-                self.send_header("Access-Control-Allow-Headers", asked or "Content-Type, Authorization, x-api-key")
+                self.send_header("Access-Control-Allow-Headers",
+                                 asked or "Content-Type, Authorization, x-api-key, X-Maya-Priority")
                 self.send_header("Access-Control-Max-Age", "600")
             self.send_header("Content-Length", "0")
             self.end_headers()
+
+        def _request_priority(self) -> int:
+            return parse_priority(self.headers.get("X-Maya-Priority"))
 
         def _authorized(self) -> bool:
             if not svc.api_key:
@@ -8387,6 +8474,7 @@ def make_handler(svc: Service):
             sampling["_api"] = "openai"
             sampling["_usage"] = self._usage_who()
             sampling["_responses"] = True
+            sampling["_priority"] = self._request_priority()
             svc.check_request(sampling)
             if req.get("background"):
                 initial = new_response(svc.model, req, status="queued")
@@ -8464,6 +8552,7 @@ def make_handler(svc: Service):
             req = svc.with_shared(req, "openai")
             req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
             req["_usage"] = "web" if req["_api"] == "web" else self._usage_who()      # (Token usage: web vs a client)
+            req["_priority"] = self._request_priority()
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
                                                      qwen4=getattr(svc.template, "qwen4", False),
@@ -8577,6 +8666,7 @@ def make_handler(svc: Service):
             req = svc.with_shared(req, "anthropic")
             req["_api"] = "anthropic"
             req["_usage"] = self._usage_who()
+            req["_priority"] = self._request_priority()
             svc.check_request(req)                             # a bad sampling field: a 400, now
             messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
                                                         qwen4=getattr(svc.template, "qwen4", False),
@@ -8655,7 +8745,7 @@ class Server(ThreadingHTTPServer):
 
 
 SERVER_ENV = ("MAYA_ENGINE_STALL_S", "MAYA_REQUEST_QUIET_S", "MAYA_DRAIN_S", "MAYA_HTTP_BACKLOG",
-              "MAYA_MAX_BODY_MIB", "MAYA_FAIR_SLICE_S", "MAYA_DS4_KEEP_THINKING",
+              "MAYA_MAX_BODY_MIB", "MAYA_FAIR_SLICE_S", "MAYA_PRIORITY_PREEMPT", "MAYA_DS4_KEEP_THINKING",
               "MAYA_SERVER_LOG", "MAYA_GLM_THINK_RESERVE", "MAYA_GLM_ROLE_STOP", "MAYA_LOOP_GUARD", "MAYA_QUEUE_PING_S",
               "MAYA_UPDATE_CHECK", "MAYA_PACK_TEMPLATE", "MAYA_GLM_ANSWER_RESERVE",
               "MAYA_REUSE_CHECK") + RESPONSE_ENV_KEYS + \

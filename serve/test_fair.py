@@ -5,6 +5,8 @@ continues an answer from wherever the prompt says it got to (as the real engine 
 """
 from __future__ import annotations
 
+import http.client
+import json
 import os
 import random
 import string
@@ -16,7 +18,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.server import IM_END, ByteTokenizer, FairLock, Service  # noqa: E402
+from serve.server import (IM_END, PRIORITY_DEFAULT, ByteTokenizer, FairLock, Server, Service,  # noqa: E402
+                          make_handler, parse_priority)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -57,11 +60,12 @@ class PausingEngine(ResumingEngine):
 
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
-        self.paused, self.pauses, self.last = False, 0, {}
+        self.paused, self.pauses, self.pause_keeps, self.last = False, 0, [], {}
 
     def pause(self, keep=False):
         self.paused = True
         self.pauses += 1
+        self.pause_keeps.append(bool(keep))
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         self.paused, late, finish = False, None, "stop"
@@ -75,11 +79,12 @@ class PausingEngine(ResumingEngine):
         self.last = {"finish": finish, "generated": 0, "prompt_ms": 0.0, "decode_ms": 0.0}
 
 
-def collect(svc, user: str, max_new: int, out: dict, cancel=None, stop_after=None):
+def collect(svc, user: str, max_new: int, out: dict, cancel=None, stop_after=None, priority=None):
     ids, thinking, max_new = svc.prepare([{"role": "user", "content": user}], None,
                                          {"enable_thinking": False}, max_new)
+    sampling = {"_priority": priority} if priority is not None else {}
     text, n = "", 0
-    gen = svc.run(ids, thinking, None, max_new, {}, cancel or threading.Event())
+    gen = svc.run(ids, thinking, None, max_new, sampling, cancel or threading.Event())
     for kind, val in gen:
         if kind == "event" and val.kind == "content":
             text += val.text
@@ -311,6 +316,173 @@ class FairSlicesParallel(unittest.TestCase):
         self.assertEqual(len(resumed), 1)
         self.assertFalse(self.svc.fifo.locked())
         self.assertEqual(self.svc.fifo._yields, 0)
+
+
+class PriorityQueueAndPreemption(unittest.TestCase):
+    """X-Maya-Priority: higher-priority requests jump the queue and preempt lower-priority runners via PAUSE keep."""
+    AFK = "".join(random.Random(801).choices(string.ascii_letters, k=600))
+    AFK2 = "".join(random.Random(802).choices(string.ascii_lowercase, k=80))
+    FAST = "interactive-ok!"
+
+    def setUp(self):
+        self.tok = ByteTokenizer()
+        self.engine = PausingEngine(self.tok, {"afk1": self.AFK, "afk2": self.AFK2, "fast": self.FAST})
+        self.svc = Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.env_slice = os.environ.get("MAYA_FAIR_SLICE_S")
+        self.env_preempt = os.environ.get("MAYA_PRIORITY_PREEMPT")
+        os.environ.pop("MAYA_FAIR_SLICE_S", None)
+        os.environ.pop("MAYA_PRIORITY_PREEMPT", None)
+
+    def tearDown(self):
+        for k, v in (("MAYA_FAIR_SLICE_S", self.env_slice), ("MAYA_PRIORITY_PREEMPT", self.env_preempt)):
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def test_parse_priority(self):
+        self.assertEqual(parse_priority(None), PRIORITY_DEFAULT)
+        self.assertEqual(parse_priority(""), PRIORITY_DEFAULT)
+        self.assertEqual(parse_priority(True), PRIORITY_DEFAULT)
+        self.assertEqual(parse_priority("bogus"), PRIORITY_DEFAULT)
+        self.assertEqual(parse_priority("afk"), 1)
+        self.assertEqual(parse_priority("LOW"), 1)
+        self.assertEqual(parse_priority("normal"), 5)
+        self.assertEqual(parse_priority("interactive"), 10)
+        self.assertEqual(parse_priority("urgent"), 20)
+        self.assertEqual(parse_priority("10"), 10)
+        self.assertEqual(parse_priority(-5), 0)
+        self.assertEqual(parse_priority(999), 100)
+
+    def test_priority_order_and_fifo_ties(self):
+        lock, order = FairLock(), []
+        lock.acquire()
+        spec = [("low-1", 1), ("mid-1", 5), ("low-2", 1), ("high-1", 10), ("mid-2", 5), ("high-2", 10)]
+        threads = []
+        for idx, (label, prio) in enumerate(spec):
+            th = threading.Thread(
+                target=lambda l=label, p=prio: (lock.acquire(priority=p), order.append(l), lock.release()))
+            th.start()
+            threads.append(th)
+            while lock.waiting() < idx + 1:
+                time.sleep(0.001)
+        lock.release()
+        for th in threads:
+            th.join(5)
+        self.assertEqual(order, ["high-1", "high-2", "mid-1", "mid-2", "low-1", "low-2"])
+        self.assertFalse(lock.locked())
+
+    def test_claim_preempt_strictly_higher_only(self):
+        lock = FairLock(2)
+        lock.acquire(units=1)
+        lock.acquire(units=1)
+        lock.enqueue(units=1, priority=1)
+        lock.enqueue(units=1, priority=5)
+        self.assertFalse(lock.claim_preempt(5))                  # equal/lower never preempts
+        self.assertFalse(lock.claim_preempt(10))
+        self.assertTrue(lock.claim_preempt(1))                   # priority 5 > 1 needs 1 slot
+        self.assertFalse(lock.claim_preempt(1))                  # already covered by pending yield
+        lock.unclaim_yield()
+        self.assertTrue(lock.claim_preempt(1))
+
+    def test_interactive_preempts_afk_and_resumes_before_queued_afk(self):
+        out = {}
+        a1 = threading.Thread(target=collect, args=(self.svc, "afk1", 4096, out), kwargs={"priority": 1})
+        a1.start()
+        while self.svc.latest_request not in self.svc.current_requests:
+            time.sleep(0.001)
+        a2 = threading.Thread(target=collect, args=(self.svc, "afk2", 4096, out), kwargs={"priority": 1})
+        a2.start()
+        while self.svc.fifo.waiting() < 1:
+            time.sleep(0.001)
+        fast = threading.Thread(target=collect, args=(self.svc, "fast", 4096, out), kwargs={"priority": 10})
+        fast.start()
+        for th in (a1, a2, fast):
+            th.join(30)
+        self.assertEqual(out["fast"][0], self.FAST)
+        self.assertEqual(out["afk1"][0], self.AFK)               # nothing lost or duplicated across PAUSE keep
+        self.assertEqual(out["afk2"][0], self.AFK2)
+        self.assertLess(out["fast"][1], out["afk1"][1])          # interactive finished before afk1
+        self.assertLess(out["afk1"][1], out["afk2"][1])          # preempted afk1 resumed before queued afk2
+        self.assertGreaterEqual(self.engine.pauses, 1)
+        self.assertTrue(all(self.engine.pause_keeps))            # PAUSE keep pinned state in RAM
+        self.assertFalse(self.svc.fifo.locked())
+        self.assertEqual(self.svc.fifo._yields, 0)
+
+    def test_same_priority_does_not_preempt(self):
+        out = {}
+        a = threading.Thread(target=collect, args=(self.svc, "afk1", 4096, out), kwargs={"priority": 10})
+        a.start()
+        while self.svc.latest_request not in self.svc.current_requests:
+            time.sleep(0.001)
+        b = threading.Thread(target=collect, args=(self.svc, "fast", 4096, out), kwargs={"priority": 10})
+        b.start()
+        a.join(30)
+        b.join(30)
+        self.assertLess(out["afk1"][1], out["fast"][1])          # equal priority: no preemption
+        self.assertEqual(self.engine.pauses, 0)
+
+    def test_preempt_can_be_disabled_via_env_while_keeping_queue_order(self):
+        os.environ["MAYA_PRIORITY_PREEMPT"] = "0"
+        out = {}
+        a1 = threading.Thread(target=collect, args=(self.svc, "afk1", 4096, out), kwargs={"priority": 1})
+        a1.start()
+        while self.svc.latest_request not in self.svc.current_requests:
+            time.sleep(0.001)
+        a2 = threading.Thread(target=collect, args=(self.svc, "afk2", 4096, out), kwargs={"priority": 1})
+        a2.start()
+        while self.svc.fifo.waiting() < 1:
+            time.sleep(0.001)
+        fast = threading.Thread(target=collect, args=(self.svc, "fast", 4096, out), kwargs={"priority": 10})
+        fast.start()
+        for th in (a1, a2, fast):
+            th.join(30)
+        self.assertEqual(self.engine.pauses, 0)                  # running afk1 was NOT preempted
+        self.assertLess(out["afk1"][1], out["fast"][1])          # afk1 finished first
+        self.assertLess(out["fast"][1], out["afk2"][1])          # fast still jumped ahead of queued afk2
+
+    def test_http_header_preempts_over_openai_endpoint(self):
+        srv = Server(("127.0.0.1", 0), make_handler(self.svc))
+        port = srv.server_address[1]
+        th_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+        th_srv.start()
+        out = {}
+
+        def post(prompt: str, prio: str):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+            body = json.dumps({
+                "model": "test",
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": 4096,
+                "chat_template_kwargs": {"enable_thinking": False},
+            })
+            conn.request("POST", "/v1/chat/completions", body=body, headers={
+                "Content-Type": "application/json",
+                "X-Maya-Priority": prio,
+            })
+            resp = conn.getresponse()
+            data = json.loads(resp.read().decode())
+            conn.close()
+            out[prompt] = (resp.status, data["choices"][0]["message"]["content"], time.monotonic())
+
+        try:
+            t_afk = threading.Thread(target=post, args=("afk1", "afk"))
+            t_afk.start()
+            while self.svc.latest_request not in self.svc.current_requests:
+                time.sleep(0.001)
+            t_fast = threading.Thread(target=post, args=("fast", "10"))
+            t_fast.start()
+            t_afk.join(30)
+            t_fast.join(30)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assertEqual(out["fast"][0], 200)
+        self.assertEqual(out["afk1"][0], 200)
+        self.assertEqual(out["fast"][1], self.FAST)
+        self.assertEqual(out["afk1"][1], self.AFK)
+        self.assertLess(out["fast"][2], out["afk1"][2])
+        self.assertGreaterEqual(self.engine.pauses, 1)
 
 
 if __name__ == "__main__":
