@@ -19987,12 +19987,26 @@ static uint64_t host_mem_available_bytes() {
 #else
     std::ifstream f("/proc/meminfo");
     std::string key;
-    uint64_t kb = 0;
-    std::string unit;
-    while (f >> key >> kb >> unit) {
-        if (key == "MemAvailable:") { return kb * 1024ull; }
+    uint64_t val = 0;
+    uint64_t mem_avail_b = 0;
+    uint64_t hp_free = 0;
+    uint64_t hp_size_kb = 2048;
+    std::string line;
+    while (std::getline(f, line)) {
+        std::istringstream iss(line);
+        if (!(iss >> key >> val)) { continue; }
+        if (key == "MemAvailable:") { mem_avail_b = val * 1024ull; }
+        else if (key == "HugePages_Free:") { hp_free = val; }
+        else if (key == "Hugepagesize:") { hp_size_kb = val; }
     }
-    return 8ull << 30;
+    if (mem_avail_b == 0) { mem_avail_b = 8ull << 30; }
+    // When MAYA_NC_ARENA_HUGEPAGES=1, pre-reserved static 2-MiB hugepages are subtracted from Linux MemAvailable
+    // even though the RAM expert arena will allocate straight out of them.
+    const char * hp_env = std::getenv("MAYA_NC_ARENA_HUGEPAGES");
+    if (hp_env && hp_env[0] == '1' && hp_env[1] == '\0' && hp_free > 0) {
+        mem_avail_b += hp_free * hp_size_kb * 1024ull;
+    }
+    return mem_avail_b;
 #endif
 }
 
@@ -22911,9 +22925,29 @@ class cuda_backend final : public backend {
                                 const size_t ub = (size_t) n_ram * l.up_stride;
                                 const size_t db = (size_t) n_ram * l.dn_stride;
                                 ensure_moe_cpu_pools();
-                                auto alloc_aligned64 = [](size_t bytes) -> uint8_t * {
-                                    void * p = nullptr;
+                                auto alloc_arena = [&](size_t bytes, bool & is_hugetlb) -> uint8_t * {
+                                    is_hugetlb = false;
                                     const size_t sz = bytes ? bytes : 64u;
+#if defined(__linux__) && defined(MAP_HUGETLB)
+                                    static const bool want_hp = (env_flag("MAYA_NC_ARENA_HUGEPAGES") == 1);
+                                    if (want_hp && sz >= (2ull << 20)) {
+                                        const size_t msz = (sz + (2ull << 20) - 1u) & ~((2ull << 20) - 1u);
+                                        void * hp = mmap(nullptr, msz, PROT_READ | PROT_WRITE,
+                                                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB, -1, 0);
+                                        if (hp != MAP_FAILED) {
+                                            host_hugetlb_allocs_.emplace_back(hp, msz);
+                                            is_hugetlb = true;
+                                            return reinterpret_cast<uint8_t *>(hp);
+                                        }
+                                        static bool hp_warned = false;
+                                        if (!hp_warned) {
+                                            hp_warned = true;
+                                            std::fprintf(stderr, "maya-nemochonk: MAYA_NC_ARENA_HUGEPAGES=1: mmap(MAP_HUGETLB, %.1f MiB) failed (%s); falling back to normal pages\n",
+                                                         (double) msz / (1024.0 * 1024.0), std::strerror(errno));
+                                        }
+                                    }
+#endif
+                                    void * p = nullptr;
 #ifdef _WIN32
                                     p = _aligned_malloc(sz, 64u);
 #else
@@ -22934,9 +22968,11 @@ class cuda_backend final : public backend {
                                 const uint64_t up_ps = l.up_stride / (uint64_t) nh;
                                 const uint64_t dn_ps = l.dn_stride / (uint64_t) nh;
                                 bool alloc_ok = true;
+                                bool up_is_hp[nc::kMaxNumaPools] = {};
+                                bool dn_is_hp[nc::kMaxNumaPools] = {};
                                 for (int X = 0; X < nh; ++X) {
-                                    l.up_ram_parts[X] = alloc_aligned64((size_t) n_ram * (size_t) up_ps);
-                                    l.dn_ram_parts[X] = alloc_aligned64((size_t) n_ram * (size_t) dn_ps);
+                                    l.up_ram_parts[X] = alloc_arena((size_t) n_ram * (size_t) up_ps, up_is_hp[X]);
+                                    l.dn_ram_parts[X] = alloc_arena((size_t) n_ram * (size_t) dn_ps, dn_is_hp[X]);
                                     if (!l.up_ram_parts[X] || !l.dn_ram_parts[X]) { alloc_ok = false; break; }
                                 }
                                 if (alloc_ok) {
@@ -22964,8 +23000,8 @@ class cuda_backend final : public backend {
                                         for (int X = 1; X < nh; ++X) { moe_cpu_pools_[(size_t) X]->wait(); }
                                     }
                                     for (int X = 0; X < nh; ++X) {
-                                        host_plain_allocs_.push_back(l.up_ram_parts[X]);
-                                        host_plain_allocs_.push_back(l.dn_ram_parts[X]);
+                                        if (!up_is_hp[X]) { host_plain_allocs_.push_back(l.up_ram_parts[X]); }
+                                        if (!dn_is_hp[X]) { host_plain_allocs_.push_back(l.dn_ram_parts[X]); }
                                     }
 #if defined(MAYA_USE_HIP)
                                     // Page-lock the arena (opt-in, MAYA_NC_PIN_RAM=1) so the prompt's expert staging
@@ -22975,6 +23011,7 @@ class cuda_backend final : public backend {
                                         for (int X = 0; X < nh && pin_ok; ++X) {
                                             void * ps[2] = {l.up_ram_parts[X], l.dn_ram_parts[X]};
                                             const size_t bs[2] = {(size_t) n_ram * (size_t) up_ps, (size_t) n_ram * (size_t) dn_ps};
+                                            const bool hps[2] = {up_is_hp[X], dn_is_hp[X]};
                                             for (int q = 0; q < 2; ++q) {
 #if defined(__linux__)
                                                 // MAYA_NC_PIN_STABLE=1: the registered arena is GPU-mapped user memory
@@ -22984,7 +23021,8 @@ class cuda_backend final : public backend {
                                                 // (KFD evicted_ms; seconds each time with tens of GB registered).
                                                 // mlock keeps it out of swap (and, with the sysctl
                                                 // vm.compact_unevictable_allowed=0, out of compaction too).
-                                                if (env_flag("MAYA_NC_PIN_STABLE") == 1) {
+                                                // Static MAP_HUGETLB pages are already permanently unswappable/uncompactable.
+                                                if (!hps[q] && env_flag("MAYA_NC_PIN_STABLE") == 1) {
                                                     static bool said = false;
                                                     if (mlock(ps[q], bs[q]) != 0 && !said) {
                                                         said = true;
@@ -26677,6 +26715,12 @@ class cuda_backend final : public backend {
 #endif
         }
         host_plain_allocs_.clear();
+#if defined(__linux__)
+        for (const auto & hp : host_hugetlb_allocs_) {
+            if (hp.first) { (void) munmap(hp.first, hp.second); }
+        }
+        host_hugetlb_allocs_.clear();
+#endif
         if (h_streams_) {
             cudaSetDevice(devs_.empty() ? 0 : devs_[0].runtime);
             cudaFreeHost(h_streams_);
@@ -28552,6 +28596,9 @@ class cuda_backend final : public backend {
     std::vector<const uint8_t *> moe_c_up_ptrs_[nc::kMaxNumaPools];
     std::vector<const uint8_t *> moe_c_dn_ptrs_[nc::kMaxNumaPools];
     std::vector<void *> host_plain_allocs_;
+#if defined(__linux__)
+    std::vector<std::pair<void *, size_t>> host_hugetlb_allocs_;
+#endif
     std::vector<void *> host_registered_;
     int32_t * h_moe_ids_ = nullptr;
     float *   h_moe_wts_ = nullptr;
