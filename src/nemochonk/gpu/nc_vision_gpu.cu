@@ -469,9 +469,20 @@ uint16_t f32_to_bf16_rn(float v) {
 bool upload_weight_bf16(const gguf_tensor & t, uint16_t * d_buf, std::vector<uint16_t> & h_tmp,
                         cudaStream_t st, std::string & err) {
     if (t.type == T_BF16) {
+#if defined(MAYA_USE_HIP)
+        // Stage through writable h_tmp so ROCr does not trigger FOLL_WRITE init_user_pages:-1 on PROT_READ GGUF mmaps.
+        h_tmp.resize((size_t) t.nbytes / sizeof(uint16_t));
+        std::memcpy(h_tmp.data(), t.data, (size_t) t.nbytes);
+        const cudaError_t e = cudaMemcpyAsync(d_buf, h_tmp.data(), (size_t) t.nbytes, cudaMemcpyHostToDevice, st);
+        if (e != cudaSuccess) { err = std::string("cudaMemcpyAsync(bf16): ") + cudaGetErrorString(e); return false; }
+        const cudaError_t se = cudaStreamSynchronize(st);
+        if (se != cudaSuccess) { err = std::string("cudaStreamSynchronize(bf16): ") + cudaGetErrorString(se); return false; }
+        return true;
+#else
         const cudaError_t e = cudaMemcpyAsync(d_buf, t.data, (size_t) t.nbytes, cudaMemcpyHostToDevice, st);
         if (e != cudaSuccess) { err = std::string("cudaMemcpyAsync(bf16): ") + cudaGetErrorString(e); return false; }
         return true;
+#endif
     }
     const std::vector<float> f = tensor_f32(t);
     h_tmp.resize(f.size());

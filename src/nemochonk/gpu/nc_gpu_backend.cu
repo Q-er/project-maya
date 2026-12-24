@@ -22276,7 +22276,7 @@ class cuda_backend final : public backend {
             cudaSetDevice(devs_[(size_t) di].runtime);
             uint8_t * p = nullptr;
             NCCK(cudaMalloc(&p, t.nbytes ? t.nbytes : 1));
-            if (t.nbytes) { NCCK(cudaMemcpy(p, t.data, t.nbytes, cudaMemcpyHostToDevice)); }
+            if (t.nbytes) { NCCK(h2d_upload(p, t.data, t.nbytes)); }
             allocs_.emplace_back(di, p);
             up += t.nbytes;
             return p;
@@ -22380,7 +22380,7 @@ class cuda_backend final : public backend {
             cudaSetDevice(devs_[(size_t) di].runtime);
             uint8_t * p = nullptr;
             NCCK(cudaMalloc(&p, nb ? nb : 1));
-            if (nb) { NCCK(cudaMemcpy(p, tp->data + (size_t) row0 * rb, nb, cudaMemcpyHostToDevice)); }
+            if (nb) { NCCK(h2d_upload(p, tp->data + (size_t) row0 * rb, nb)); }
             allocs_.emplace_back(di, p);
             up += nb;
             dm.d = p;
@@ -22672,17 +22672,15 @@ class cuda_backend final : public backend {
                             NCCK(cudaMalloc(&up_vram_d, ub));
                             NCCK(cudaMalloc(&dn_vram_d, db));
                             if (is_identity) {
-                                NCCK(cudaMemcpy(up_vram_d, l.h_up_src, ub, cudaMemcpyHostToDevice));
-                                NCCK(cudaMemcpy(dn_vram_d, l.h_dn_src, db, cudaMemcpyHostToDevice));
+                                NCCK(h2d_upload(up_vram_d, l.h_up_src, ub));
+                                NCCK(h2d_upload(dn_vram_d, l.h_dn_src, db));
                             } else {
                                 for (uint32_t j = 0; j < n_vram; ++j) {
                                     const uint32_t e = order[j];
-                                    NCCK(cudaMemcpy(up_vram_d + (size_t) j * l.up_stride,
-                                                    l.h_up_src + (size_t) e * l.up_stride, l.up_stride,
-                                                    cudaMemcpyHostToDevice));
-                                    NCCK(cudaMemcpy(dn_vram_d + (size_t) j * l.dn_stride,
-                                                    l.h_dn_src + (size_t) e * l.dn_stride, l.dn_stride,
-                                                    cudaMemcpyHostToDevice));
+                                    NCCK(h2d_upload(up_vram_d + (size_t) j * l.up_stride,
+                                                    l.h_up_src + (size_t) e * l.up_stride, l.up_stride));
+                                    NCCK(h2d_upload(dn_vram_d + (size_t) j * l.dn_stride,
+                                                    l.h_dn_src + (size_t) e * l.dn_stride, l.dn_stride));
                                 }
                             }
                             allocs_.emplace_back(di, up_vram_d);
@@ -22726,19 +22724,15 @@ class cuda_backend final : public backend {
                                 NCCK(cudaMalloc(&h_up_d, ub));
                                 NCCK(cudaMalloc(&h_dn_d, db));
                                 if (is_identity) {
-                                    NCCK(cudaMemcpy(h_up_d, l.h_up_src + (size_t) n_vram * l.up_stride, ub,
-                                                    cudaMemcpyHostToDevice));
-                                    NCCK(cudaMemcpy(h_dn_d, l.h_dn_src + (size_t) n_vram * l.dn_stride, db,
-                                                    cudaMemcpyHostToDevice));
+                                    NCCK(h2d_upload(h_up_d, l.h_up_src + (size_t) n_vram * l.up_stride, ub));
+                                    NCCK(h2d_upload(h_dn_d, l.h_dn_src + (size_t) n_vram * l.dn_stride, db));
                                 } else {
                                     for (uint32_t j = 0; j < n_helper; ++j) {
                                         const uint32_t e = order[n_vram + j];
-                                        NCCK(cudaMemcpy(h_up_d + (size_t) j * l.up_stride,
-                                                        l.h_up_src + (size_t) e * l.up_stride, l.up_stride,
-                                                        cudaMemcpyHostToDevice));
-                                        NCCK(cudaMemcpy(h_dn_d + (size_t) j * l.dn_stride,
-                                                        l.h_dn_src + (size_t) e * l.dn_stride, l.dn_stride,
-                                                        cudaMemcpyHostToDevice));
+                                        NCCK(h2d_upload(h_up_d + (size_t) j * l.up_stride,
+                                                        l.h_up_src + (size_t) e * l.up_stride, l.up_stride));
+                                        NCCK(h2d_upload(h_dn_d + (size_t) j * l.dn_stride,
+                                                        l.h_dn_src + (size_t) e * l.dn_stride, l.dn_stride));
                                     }
                                 }
                                 allocs_.emplace_back(helper_di_, h_up_d);
@@ -22897,17 +22891,15 @@ class cuda_backend final : public backend {
                                 NCCK(cudaMalloc(&l.up_vram_d, ub));
                                 NCCK(cudaMalloc(&l.dn_vram_d, db));
                                 if (!has_hot) {
-                                    NCCK(cudaMemcpy(l.up_vram_d, l.h_up_src, ub, cudaMemcpyHostToDevice));
-                                    NCCK(cudaMemcpy(l.dn_vram_d, l.h_dn_src, db, cudaMemcpyHostToDevice));
+                                    NCCK(h2d_upload(l.up_vram_d, l.h_up_src, ub));
+                                    NCCK(h2d_upload(l.dn_vram_d, l.h_dn_src, db));
                                 } else {
                                     for (uint32_t j = 0; j < n_vram; ++j) {
                                         const uint32_t e = ord[j];
-                                        NCCK(cudaMemcpy(l.up_vram_d + (size_t) j * l.up_stride,
-                                                        l.h_up_src + (size_t) e * l.up_stride, l.up_stride,
-                                                        cudaMemcpyHostToDevice));
-                                        NCCK(cudaMemcpy(l.dn_vram_d + (size_t) j * l.dn_stride,
-                                                        l.h_dn_src + (size_t) e * l.dn_stride, l.dn_stride,
-                                                        cudaMemcpyHostToDevice));
+                                        NCCK(h2d_upload(l.up_vram_d + (size_t) j * l.up_stride,
+                                                        l.h_up_src + (size_t) e * l.up_stride, l.up_stride));
+                                        NCCK(h2d_upload(l.dn_vram_d + (size_t) j * l.dn_stride,
+                                                        l.h_dn_src + (size_t) e * l.dn_stride, l.dn_stride));
                                     }
                                 }
                                 allocs_.emplace_back(di, l.up_vram_d);
@@ -26709,9 +26701,11 @@ class cuda_backend final : public backend {
                 mtp_files_.clear();
             }
         }
+        h2d_stage_release();
     }
 
     ~cuda_backend() override {
+        h2d_stage_release();
         if (mixed_helper_ && !profile_path_.empty() && counters_.expert_lookups > 0) {
             save_expert_profile();
         } else if (any_offload_ && !mixed_helper_ && !profile_path_.empty() &&
@@ -28790,6 +28784,53 @@ class cuda_backend final : public backend {
         mtp_pipe_graphs_.clear();
     }
     std::vector<std::unique_ptr<tiers::DirectFile>> m_files_, mtp_files_;
+    uint8_t * h2d_stage_buf_ = nullptr;
+    size_t    h2d_stage_cap_ = 0;
+    bool      h2d_stage_pinned_ = false;
+    void h2d_stage_release() {
+#if defined(MAYA_USE_HIP)
+        if (h2d_stage_buf_) {
+            if (h2d_stage_pinned_) { (void) cudaFreeHost(h2d_stage_buf_); }
+            else                   { std::free(h2d_stage_buf_); }
+            h2d_stage_buf_ = nullptr;
+            h2d_stage_cap_ = 0;
+            h2d_stage_pinned_ = false;
+        }
+#endif
+    }
+    cudaError_t h2d_upload(void * dst, const void * src, size_t nbytes) {
+        if (nbytes == 0) { return cudaSuccess; }
+#if defined(MAYA_USE_HIP)
+        // Stage uploads from read-only GGUF mmaps through a reusable writable (pinned when possible) host buffer
+        // so ROCr/amdgpu does not try FOLL_WRITE userptr pinning on PROT_READ pages (dmesg init_user_pages: -1).
+        constexpr size_t kChunk = 16u << 20;
+        const size_t need = std::min(nbytes, kChunk);
+        if (h2d_stage_cap_ < need) {
+            h2d_stage_release();
+            if (cudaHostAlloc(&h2d_stage_buf_, kChunk, cudaHostAllocDefault) == cudaSuccess) {
+                h2d_stage_cap_ = kChunk;
+                h2d_stage_pinned_ = true;
+            } else {
+                (void) cudaGetLastError();
+                h2d_stage_buf_ = static_cast<uint8_t *>(std::malloc(kChunk));
+                if (!h2d_stage_buf_) { return cudaErrorMemoryAllocation; }
+                h2d_stage_cap_ = kChunk;
+                h2d_stage_pinned_ = false;
+            }
+        }
+        const uint8_t * s = static_cast<const uint8_t *>(src);
+        uint8_t * d = static_cast<uint8_t *>(dst);
+        for (size_t off = 0; off < nbytes; off += h2d_stage_cap_) {
+            const size_t len = std::min(h2d_stage_cap_, nbytes - off);
+            std::memcpy(h2d_stage_buf_, s + off, len);
+            const cudaError_t err = cudaMemcpy(d + off, h2d_stage_buf_, len, cudaMemcpyHostToDevice);
+            if (err != cudaSuccess) { return err; }
+        }
+        return cudaSuccess;
+#else
+        return cudaMemcpy(dst, src, nbytes, cudaMemcpyHostToDevice);
+#endif
+    }
     bool any_ssd_ = false, any_ram_ = false, cpu_moe_ = false, cpu_moe_tier2_ = false, direct_io_ok_ = false;
     bool cpu_moe_shortcut_overlap_ = true;
     bool cpu_moe_mapped_sync_ = false;
@@ -28973,7 +29014,7 @@ class cuda_backend final : public backend {
         cudaSetDevice(devs_[(size_t) di].runtime);
         uint8_t * p = nullptr;
         NCCK(cudaMalloc(&p, t.nbytes ? t.nbytes : 1));
-        if (t.nbytes) { NCCK(cudaMemcpy(p, t.data, t.nbytes, cudaMemcpyHostToDevice)); }
+        if (t.nbytes) { NCCK(h2d_upload(p, t.data, t.nbytes)); }
         raw_cache_[&t] = p;
         allocs_.emplace_back(di, p);
         uploaded += t.nbytes;
