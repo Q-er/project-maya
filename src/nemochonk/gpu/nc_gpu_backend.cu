@@ -854,10 +854,12 @@ __global__ __launch_bounds__(256) void gemm_q8_0_packed_tiled_kernel(
     for (int blk = 0; blk < nb; ++blk) {
         if (blk + 1 < nb) { fetch(blk + 1); }
         int sacc[8][TPT];
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
+        if constexpr (!FAST_TILE) {
             #pragma unroll
-            for (int j = 0; j < TPT; ++j) { sacc[i][j] = 0; }
+            for (int i = 0; i < 8; ++i) {
+                #pragma unroll
+                for (int j = 0; j < TPT; ++j) { sacc[i][j] = 0; }
+            }
         }
         #pragma unroll 2
         for (int k = 0; k < 8; ++k) {
@@ -886,7 +888,9 @@ __global__ __launch_bounds__(256) void gemm_q8_0_packed_tiled_kernel(
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 #pragma unroll
-                for (int j = 0; j < TPT; ++j) { sacc[i][j] = __dp4a(wr[i], xr[j], sacc[i][j]); }
+                for (int j = 0; j < TPT; ++j) {
+                    sacc[i][j] = __dp4a(wr[i], xr[j], (FAST_TILE && k == 0) ? 0 : sacc[i][j]);
+                }
             }
         }
         const float4 wda = *reinterpret_cast<const float4 *>(&smWd[cur][FAST_TILE ? (tr * 4) : (tr * 8)]);
@@ -7088,6 +7092,7 @@ __global__ void gdp_step_reg_batch_kernel(const float * __restrict__ conv, const
 
 // Parallel time-tiled causal conv1d + SiLU for prefill (T > 16, !save_vw): bit-identical to gdp_conv_batch_kernel.
 // Vectorized float4 (4 channels/thread) with TT=32 when channels%4==0 for 4x fewer memory transactions & 2x fewer halo reads.
+template <bool FMA = false>
 __global__ void gdp_conv_batch_pf_kernel(const float * __restrict__ qkv, const float * __restrict__ conv_w,
                                          float * __restrict__ hist, float * __restrict__ conv_out, int channels,
                                          int T) {
@@ -7118,10 +7123,10 @@ __global__ void gdp_conv_batch_pf_kernel(const float * __restrict__ qkv, const f
         }
         for (int t = t0; t < t1; ++t) {
             const float4 x = qkv4[(size_t) t * ch4 + c4];
-            const float y0 = w0.x * h0.x + w0.y * h1.x + w0.z * h2.x + w0.w * x.x;
-            const float y1 = w1.x * h0.y + w1.y * h1.y + w1.z * h2.y + w1.w * x.y;
-            const float y2 = w2.x * h0.z + w2.y * h1.z + w2.z * h2.z + w2.w * x.z;
-            const float y3 = w3.x * h0.w + w3.y * h1.w + w3.z * h2.w + w3.w * x.w;
+            const float y0 = nc_fma_opt<FMA>(w0.w, x.x, nc_fma_opt<FMA>(w0.z, h2.x, nc_fma_opt<FMA>(w0.y, h1.x, w0.x * h0.x)));
+            const float y1 = nc_fma_opt<FMA>(w1.w, x.y, nc_fma_opt<FMA>(w1.z, h2.y, nc_fma_opt<FMA>(w1.y, h1.y, w1.x * h0.y)));
+            const float y2 = nc_fma_opt<FMA>(w2.w, x.z, nc_fma_opt<FMA>(w2.z, h2.z, nc_fma_opt<FMA>(w2.y, h1.z, w2.x * h0.z)));
+            const float y3 = nc_fma_opt<FMA>(w3.w, x.w, nc_fma_opt<FMA>(w3.z, h2.w, nc_fma_opt<FMA>(w3.y, h1.w, w3.x * h0.w)));
             out4[(size_t) t * ch4 + c4] = make_float4(
                 y0 / (1.0f + expf(-y0)),
                 y1 / (1.0f + expf(-y1)),
@@ -10555,6 +10560,7 @@ __global__ void attn_causal_mqa_256_f16_dpp_kernel(const float * __restrict__ q_
 // MAYA_NC_ATTN_DPP=1 for Q8_0 KV cache (mode == 2, D == 256, Vd == 256, H == 16):
 // Uses 256-thread-per-side block-aligned LDS staging (sh_kq/sh_vq uint32 + sh_kd/sh_vd float = 18 KiB)
 // and v_dot4_i32_i8 (per-block Q8 quantized Q) for Q*K, with 32-bit packed V reads.
+template <bool PIPE = false>
 __global__ void attn_causal_mqa_256_q8_dpp_kernel(const float * __restrict__ q_all, const uint8_t * __restrict__ k_cache,
                                                const uint8_t * __restrict__ v_cache, float * __restrict__ out_all,
                                                int64_t pos0, int H, float scale,
@@ -10617,28 +10623,44 @@ __global__ void attn_causal_mqa_256_q8_dpp_kernel(const float * __restrict__ q_a
     const int blk_idx = lane >> 2;
     const int q_idx   = lane * 2;
 
-    for (int j0 = 0; j0 < n_sel; j0 += 32) {
-        const int lim = (n_sel - j0 < 32) ? (n_sel - j0) : 32;
-        if (l_row < lim) {
-            const int64_t ki = use_sel ? (int64_t) sel_row[j0 + l_row] : (int64_t) (j0 + l_row);
+    float   d_n = 0.0f;
+    int32_t qv_n[8];
+    auto fetch_kv = [&](int jn) {
+        const int ln = (n_sel - jn < 32) ? (n_sel - jn) : 32;
+        if (l_row < ln) {
+            const int64_t ki = use_sel ? (int64_t) sel_row[jn + l_row] : (int64_t) (jn + l_row);
             const uint8_t * row_p = is_v
                 ? kv_row_ptr(v_cache, v_ram, kv_res, ring_lo, ki, 272u)
                 : kv_row_ptr(k_cache, k_ram, kv_res, ring_lo, ki, 272u);
             const uint8_t * bp = row_p + (size_t) l_blk * 34u;
-            const float d = nc_load_f16(bp);
-            int32_t qv[8];
-            nc_dev_memcpy(qv, bp + 2, 32);
+            d_n = nc_load_f16(bp);
+            nc_dev_memcpy(qv_n, bp + 2, 32);
+        }
+    };
+    if constexpr (PIPE) {
+        if (n_sel > 0) { fetch_kv(0); }
+    }
+
+    for (int j0 = 0; j0 < n_sel; j0 += 32) {
+        const int lim = (n_sel - j0 < 32) ? (n_sel - j0) : 32;
+        if constexpr (!PIPE) {
+            fetch_kv(j0);
+        }
+        if (l_row < lim) {
             if (is_v) {
-                sh_vd[l_row][l_blk] = d;
+                sh_vd[l_row][l_blk] = d_n;
                 #pragma unroll
-                for (int u = 0; u < 8; ++u) { sh_vq[l_row][l_blk * 8 + u] = qv[u]; }
+                for (int u = 0; u < 8; ++u) { sh_vq[l_row][l_blk * 8 + u] = qv_n[u]; }
             } else {
-                sh_kd[l_row][l_blk] = d;
+                sh_kd[l_row][l_blk] = d_n;
                 #pragma unroll
-                for (int u = 0; u < 8; ++u) { sh_kq[l_row][l_blk * 8 + u] = qv[u]; }
+                for (int u = 0; u < 8; ++u) { sh_kq[l_row][l_blk * 8 + u] = qv_n[u]; }
             }
         }
         __syncthreads();
+        if constexpr (PIPE) {
+            if (j0 + 32 < n_sel) { fetch_kv(j0 + 32); }
+        }
 
         if (h < H) {
             float my_sc = -3.402823466e+38f;
@@ -10665,6 +10687,9 @@ __global__ void attn_causal_mqa_256_q8_dpp_kernel(const float * __restrict__ q_a
 #else
                 const float ps = __shfl_sync(0xffffffffu, my_p, s);
 #endif
+                if constexpr (PIPE) {
+                    if (ps == 0.0f) { continue; }
+                }
                 const float ps_d = ps * sh_vd[s][blk_idx];
                 const int2 vv2 = *reinterpret_cast<const int2 *>(&sh_vq[s][q_idx]);
                 const uint32_t w0 = (uint32_t) vv2.x;
@@ -15363,7 +15388,7 @@ __device__ __forceinline__ int nc_mt_mxfp4_unpack4(uint32_t w, int sh) {
 // each keeps 8 rows x 4 pairs; the K loop goes one 32-value block at a time through ping-pong LDS with XOR swizzles.
 // OUT_Q8 (up only, MAYA_NC_MOE_Q8_EPI=1, n_out % 128 == 0): write the result as quant_x_q8_v4_kernel would quantize
 // it (int8 yq [pair][n_out], scales yd [pair][n_out / 32]), the down projection's input, instead of the FP32 y.
-template <bool DOWN, bool OUT_Q8 = false>
+template <bool DOWN, bool OUT_Q8 = false, bool FMA = false, bool FAST_TILE = false>
 __global__ __launch_bounds__(256) void moe_mxfp4_grouped_tiled_kernel(
         const uint8_t * __restrict__ W, const uint8_t * const * __restrict__ table, uint64_t expert_stride,
         int n_in, int n_out, int k, const int32_t * __restrict__ uniq_eids, const int32_t * __restrict__ exp_off,
@@ -15434,8 +15459,8 @@ __global__ __launch_bounds__(256) void moe_mxfp4_grouped_tiled_kernel(
     const int tc = (wv >> 2) * 8 + (lane >> 2);  // 4 consecutive pairs from tc * 4
     const int lr = tid >> 1, lhalf = tid & 1;    // loader: 128 rows x 2 halves of 8 bytes
     const int lc = tid >> 2, lk = tid & 3;       // loader: 64 pairs x 4 chunks of 8 bytes
-    const int lr_sw = lr ^ (lhalf << 2);
-    const int lc_sw = lc ^ (lk << 2);
+    const int lr_sw = FAST_TILE ? (lr ^ (lhalf << 4)) : (lr ^ (lhalf << 2));
+    const int lc_sw = FAST_TILE ? (lc ^ (lk << 3)) : (lc ^ (lk << 2));
     const int r_blk = (int) blockIdx.x * 128;
     const int gr = r_blk + lr;
     const nc_mt_gptr_u8 w_row = (gr < n_out) ? (nc_mt_gptr_u8) (exp_base + (size_t) gr * (size_t) nb * 17u) : nullptr;
@@ -15483,25 +15508,27 @@ __global__ __launch_bounds__(256) void moe_mxfp4_grouped_tiled_kernel(
     for (int blk = 0; blk < nb; ++blk) {
         if (blk + 1 < nb) { fetch(blk + 1); }
         int sacc[8][4];
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
+        if constexpr (!FAST_TILE) {
             #pragma unroll
-            for (int j = 0; j < 4; ++j) { sacc[i][j] = 0; }
+            for (int i = 0; i < 8; ++i) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) { sacc[i][j] = 0; }
+            }
         }
         #pragma unroll 2
         for (int kk = 0; kk < 8; ++kk) {
-            const int wsw = ((kk >> 1) & 1) << 2;
-            const int xsw = (kk >> 1) << 2;
+            const int wsw = FAST_TILE ? (((kk >> 1) & 1) << 4) : (((kk >> 1) & 1) << 2);
+            const int xsw = FAST_TILE ? ((kk >> 1) << 3) : ((kk >> 1) << 2);
             const int4 wa = *reinterpret_cast<const int4 *>(&smW[cur][kk][(tr * 8) ^ wsw]);
             const int4 wb = *reinterpret_cast<const int4 *>(&smW[cur][kk][(tr * 8 + 4) ^ wsw]);
             const int4 xv = *reinterpret_cast<const int4 *>(&smX[cur][kk][(tc * 4) ^ xsw]);
             const int wrr[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                sacc[i][0] = __dp4a(wrr[i], xv.x, sacc[i][0]);
-                sacc[i][1] = __dp4a(wrr[i], xv.y, sacc[i][1]);
-                sacc[i][2] = __dp4a(wrr[i], xv.z, sacc[i][2]);
-                sacc[i][3] = __dp4a(wrr[i], xv.w, sacc[i][3]);
+                sacc[i][0] = __dp4a(wrr[i], xv.x, (FAST_TILE && kk == 0) ? 0 : sacc[i][0]);
+                sacc[i][1] = __dp4a(wrr[i], xv.y, (FAST_TILE && kk == 0) ? 0 : sacc[i][1]);
+                sacc[i][2] = __dp4a(wrr[i], xv.z, (FAST_TILE && kk == 0) ? 0 : sacc[i][2]);
+                sacc[i][3] = __dp4a(wrr[i], xv.w, (FAST_TILE && kk == 0) ? 0 : sacc[i][3]);
             }
         }
         const float4 wda = *reinterpret_cast<const float4 *>(&smWd[cur][tr * 8]);
@@ -15512,7 +15539,9 @@ __global__ __launch_bounds__(256) void moe_mxfp4_grouped_tiled_kernel(
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             #pragma unroll
-            for (int j = 0; j < 4; ++j) { acc[i][j] += (wdv[i] * xdv[j]) * (float) sacc[i][j]; }
+            for (int j = 0; j < 4; ++j) {
+                acc[i][j] = nc_fma_opt<FMA>(wdv[i] * xdv[j], (float) sacc[i][j], acc[i][j]);
+            }
         }
         if (blk + 1 < nb) {
             const int nxt = cur ^ 1;
@@ -15707,10 +15736,12 @@ __global__ __launch_bounds__(256) void moe_mxfp4_grouped_tiled8_kernel(
     for (int blk = 0; blk < nb; ++blk) {
         if (blk + 1 < nb) { fetch(blk + 1); }
         int sacc[8][8];
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
+        if constexpr (!FAST_TILE) {
             #pragma unroll
-            for (int j = 0; j < 8; ++j) { sacc[i][j] = 0; }
+            for (int i = 0; i < 8; ++i) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) { sacc[i][j] = 0; }
+            }
         }
         #pragma unroll 2
         for (int kk = 0; kk < 8; ++kk) {
@@ -15724,7 +15755,9 @@ __global__ __launch_bounds__(256) void moe_mxfp4_grouped_tiled8_kernel(
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 #pragma unroll
-                for (int j = 0; j < 8; ++j) { sacc[i][j] = __dp4a(wrr[i], xr[j], sacc[i][j]); }
+                for (int j = 0; j < 8; ++j) {
+                    sacc[i][j] = __dp4a(wrr[i], xr[j], (FAST_TILE && kk == 0) ? 0 : sacc[i][j]);
+                }
             }
         }
         const float4 wda = *reinterpret_cast<const float4 *>(&smWd[cur][tr * 8]);
@@ -31216,8 +31249,14 @@ class cuda_backend final : public backend {
         if (K_ == 128 && Vh_ <= 64) {
             if (!save_vw && T > 16) {
                 const int ch_work = ((ch & 3) == 0) ? (ch >> 2) : ch;
-                gdp_conv_batch_pf_kernel<<<dim3((unsigned) grid_for(ch_work, 256), (unsigned) grid_for(T, 32), 1u), 256, 0, st>>>(
-                    w.qkv, l.ssm_conv_w, gs.conv_hist, w.conv, ch, T);
+                static const bool pf_fast = (env_flag("MAYA_NC_PREFILL_FAST") == 1);
+                if (pf_fast) {
+                    gdp_conv_batch_pf_kernel<true><<<dim3((unsigned) grid_for(ch_work, 256), (unsigned) grid_for(T, 32), 1u), 256, 0, st>>>(
+                        w.qkv, l.ssm_conv_w, gs.conv_hist, w.conv, ch, T);
+                } else {
+                    gdp_conv_batch_pf_kernel<false><<<dim3((unsigned) grid_for(ch_work, 256), (unsigned) grid_for(T, 32), 1u), 256, 0, st>>>(
+                        w.qkv, l.ssm_conv_w, gs.conv_hist, w.conv, ch, T);
+                }
             } else {
                 gdp_conv_batch_kernel<<<grid_for(ch, 256), 256, 0, st>>>(
                     w.qkv, l.ssm_conv_w, gs.conv_hist, w.conv, ch, T, save_vw ? vw.conv : nullptr);
@@ -33841,7 +33880,24 @@ class cuda_backend final : public backend {
                         NCCK(cudaGetLastError());
                     }
                     if (stage_tiled) {
-                        if ((pf_fma || q8_fast_tile) && nc_moe_t8_on() && (L_ % 256) == 0) {
+                        static const bool pf_fast = (env_flag("MAYA_NC_PREFILL_FAST") == 1);
+                        if (pf_fast && (L_ % 128) == 0) {
+                            // 128x64 zero-bank-conflict tile: doubles grid.x (3->6) & 2x occupancy for staged batches (bc=16).
+                            const dim3 mg128((unsigned) ((L_ + 127) / 128), nc_moe_tiled_grid_y(n_batch_p, bc), 1u);
+                            if (pf_fma) {
+                                moe_mxfp4_grouped_tiled_kernel<true, false, true, true><<<mg128, 256, 0, st>>>(
+                                    d.stage_dn_d[bank], nullptr, l.dn_stride, (int) Fx_, (int) L_, (int) k_,
+                                    d.stage_meta_d[bank], d.stage_meta_d[bank] + kOffPos, w.moe_sorted_pairs + g_tot + base_p,
+                                    d.stage_meta_d[bank] + kNuniqPos, w.router_wts, reinterpret_cast<const int8_t *>(w.xq), w.xd,
+                                    w.buf_a);
+                            } else {
+                                moe_mxfp4_grouped_tiled_kernel<true, false, false, true><<<mg128, 256, 0, st>>>(
+                                    d.stage_dn_d[bank], nullptr, l.dn_stride, (int) Fx_, (int) L_, (int) k_,
+                                    d.stage_meta_d[bank], d.stage_meta_d[bank] + kOffPos, w.moe_sorted_pairs + g_tot + base_p,
+                                    d.stage_meta_d[bank] + kNuniqPos, w.router_wts, reinterpret_cast<const int8_t *>(w.xq), w.xd,
+                                    w.buf_a);
+                            }
+                        } else if ((pf_fma || q8_fast_tile) && nc_moe_t8_on() && (L_ % 256) == 0) {
                             const dim3 mg((unsigned) (L_ / 256), nc_moe_tiled_grid_y(n_batch_p, bc), 1u);
                             if (pf_fma && q8_fast_tile) {
                                 moe_mxfp4_grouped_tiled8_kernel<true, false, true, true><<<mg, 256, 0, st>>>(
@@ -35471,9 +35527,16 @@ class cuda_backend final : public backend {
                                        const int32_t * sel_ptr, int tk) {
             static const bool attn_dpp = (env_flag("MAYA_NC_ATTN_DPP") == 1);
             if (mode == 2) {
-                attn_causal_mqa_256_q8_dpp_kernel<<<dim3(1u, (unsigned) B_in, 1u), 512u, 0, st>>>(
-                    q_ptr, kv.k, kv.v, o_ptr, p0_in, (int) H_, attn_scale_, sel_ptr, tk,
-                    k_ram_w, v_ram_w, kv_res, ring_lo_batch);
+                static const bool pf_fast = (env_flag("MAYA_NC_PREFILL_FAST") == 1);
+                if (pf_fast) {
+                    attn_causal_mqa_256_q8_dpp_kernel<true><<<dim3(1u, (unsigned) B_in, 1u), 512u, 0, st>>>(
+                        q_ptr, kv.k, kv.v, o_ptr, p0_in, (int) H_, attn_scale_, sel_ptr, tk,
+                        k_ram_w, v_ram_w, kv_res, ring_lo_batch);
+                } else {
+                    attn_causal_mqa_256_q8_dpp_kernel<false><<<dim3(1u, (unsigned) B_in, 1u), 512u, 0, st>>>(
+                        q_ptr, kv.k, kv.v, o_ptr, p0_in, (int) H_, attn_scale_, sel_ptr, tk,
+                        k_ram_w, v_ram_w, kv_res, ring_lo_batch);
+                }
                 return;
             }
 #if defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
@@ -36599,8 +36662,14 @@ class cuda_backend final : public backend {
         if (K_ == 128 && Vh_ <= 64) {
             if (!save_vw && T > 16) {
                 const int ch_work = ((ch_loc & 3) == 0) ? (ch_loc >> 2) : ch_loc;
-                gdp_conv_batch_pf_kernel<<<dim3((unsigned) grid_for(ch_work, 256), (unsigned) grid_for(T, 32), 1u), 256, 0, st>>>(
-                    w.qkv, l.ssm_conv_w, gs.conv_hist, w.conv, ch_loc, T);
+                static const bool pf_fast = (env_flag("MAYA_NC_PREFILL_FAST") == 1);
+                if (pf_fast) {
+                    gdp_conv_batch_pf_kernel<true><<<dim3((unsigned) grid_for(ch_work, 256), (unsigned) grid_for(T, 32), 1u), 256, 0, st>>>(
+                        w.qkv, l.ssm_conv_w, gs.conv_hist, w.conv, ch_loc, T);
+                } else {
+                    gdp_conv_batch_pf_kernel<false><<<dim3((unsigned) grid_for(ch_work, 256), (unsigned) grid_for(T, 32), 1u), 256, 0, st>>>(
+                        w.qkv, l.ssm_conv_w, gs.conv_hist, w.conv, ch_loc, T);
+                }
             } else {
                 gdp_conv_batch_kernel<<<grid_for(ch_loc, 256), 256, 0, st>>>(
                     w.qkv, l.ssm_conv_w, gs.conv_hist, w.conv, ch_loc, T, save_vw ? vw.conv : nullptr);
