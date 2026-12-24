@@ -10204,7 +10204,6 @@ __global__ void attn_causal_mqa_256_f16_kernel(const float * __restrict__ q_all,
     __shared__ __half  sh_k[32][256];
     __shared__ __half  sh_v[32][256];
     __shared__ int32_t sh_key[32];
-    __shared__ int32_t sh_key[32];
 
     const int t     = (int) blockIdx.y;
     const int tid   = (int) threadIdx.x;
@@ -16071,6 +16070,103 @@ void shexp_up_moe_up_pair_kernel(const int4 * __restrict__ Wq, const __half * __
         } else {
             nc_hip_moe_up_chunk_2r<16>(r0, r1, has_r1, row0, row1, nb, n_out, k, sorted_pairs, c0, m, lane, blk_in_8, qword, xq, xd, y);
         }
+    }
+}
+
+// MAYA_NC_MOE_T1_FAST=1: dedicated low-VGPR T==1 (M==1) variants of shexp_up_moe_up_pair, moe_up, and moe_down.
+// Eliminates the unused M=2..16 inlines (119-120 VGPRs -> ~40-56 VGPRs, 2x wave occupancy) while keeping
+// bit-identical FP32 accumulation order.
+__global__ __launch_bounds__(256)
+void shexp_up_moe_up_pair_t1_kernel(const int4 * __restrict__ Wq, const __half * __restrict__ Wd,
+                                    const float * __restrict__ xs, float * __restrict__ ys, int ns_out, int ns_in, int nbs,
+                                    const uint8_t * __restrict__ W, const uint8_t * const * __restrict__ table,
+                                    uint64_t expert_stride, int n_in, int n_out, int k,
+                                    const int32_t * __restrict__ uniq_eids, const int32_t * __restrict__ exp_off,
+                                    const int32_t * __restrict__ sorted_pairs, const int32_t * __restrict__ d_n_uniq,
+                                    const int32_t * __restrict__ xq, const float * __restrict__ xd,
+                                    float * __restrict__ y, int gxm) {
+    if ((int) blockIdx.x < nbs) {
+        gemm_q8_0_packed_lds_nt_body<1, true, true>(Wq, Wd, xs, ns_in, ys, ns_out, ns_out, ns_in, (int) blockIdx.x, nbs);
+        return;
+    }
+    const int idx = (int) blockIdx.x - nbs;
+    const int u   = idx / gxm;
+    const int bxm = idx - u * gxm;
+    if (u >= *d_n_uniq) { return; }
+    const int warp = (int) threadIdx.x >> 5, lane = (int) threadIdx.x & 31;
+    const int row0 = bxm * 16 + warp;
+    if (row0 >= n_out) { return; }
+    const int  row1   = row0 + 8;
+    const bool has_r1 = (row1 < n_out);
+    const int       nb       = n_in >> 5;
+    const int32_t   eid      = uniq_eids[u];
+    const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
+    if (!exp_base) { return; }
+    const uint8_t * r0       = exp_base + (size_t) row0 * (size_t) nb * 17u;
+    const uint8_t * r1       = has_r1 ? (exp_base + (size_t) row1 * (size_t) nb * 17u) : r0;
+    const int       p0       = exp_off[u];
+    const int       p1       = exp_off[u + 1];
+    const int       blk_in_8 = lane >> 2;
+    const int       qword    = lane & 3;
+    for (int c0 = p0; c0 < p1; ++c0) {
+        nc_hip_moe_up_chunk_2r<1>(r0, r1, has_r1, row0, row1, nb, n_out, k, sorted_pairs, c0, 1, lane, blk_in_8, qword, xq, xd, y);
+    }
+}
+
+__global__ __launch_bounds__(256)
+void moe_up_mxfp4_t1_kernel(const uint8_t * __restrict__ W, const uint8_t * const * __restrict__ table,
+                            uint64_t expert_stride, int n_in, int n_out, int k,
+                            const int32_t * __restrict__ uniq_eids, const int32_t * __restrict__ exp_off,
+                            const int32_t * __restrict__ sorted_pairs, const int32_t * __restrict__ d_n_uniq,
+                            const int32_t * __restrict__ xq, const float * __restrict__ xd, float * __restrict__ y) {
+    const int u = (int) blockIdx.y;
+    if (u >= *d_n_uniq) { return; }
+    const int warp = (int) threadIdx.x >> 5, lane = (int) threadIdx.x & 31;
+    const int row0 = (int) blockIdx.x * 16 + warp;
+    if (row0 >= n_out) { return; }
+    const int  row1   = row0 + 8;
+    const bool has_r1 = (row1 < n_out);
+    const int       nb       = n_in >> 5;
+    const int32_t   eid      = uniq_eids[u];
+    const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
+    if (!exp_base) { return; }
+    const uint8_t * r0       = exp_base + (size_t) row0 * (size_t) nb * 17u;
+    const uint8_t * r1       = has_r1 ? (exp_base + (size_t) row1 * (size_t) nb * 17u) : r0;
+    const int       p0       = exp_off[u];
+    const int       p1       = exp_off[u + 1];
+    const int       blk_in_8 = lane >> 2;
+    const int       qword    = lane & 3;
+    for (int c0 = p0; c0 < p1; ++c0) {
+        nc_hip_moe_up_chunk_2r<1>(r0, r1, has_r1, row0, row1, nb, n_out, k, sorted_pairs, c0, 1, lane, blk_in_8, qword, xq, xd, y);
+    }
+}
+
+__global__ __launch_bounds__(256)
+void moe_down_slot_mxfp4_t1_kernel(const uint8_t * __restrict__ W, const uint8_t * const * __restrict__ table,
+                                   uint64_t expert_stride, int n_in, int n_out,
+                                   const int32_t * __restrict__ uniq_eids, const int32_t * __restrict__ exp_off,
+                                   const int32_t * __restrict__ sorted_pairs, const int32_t * __restrict__ d_n_uniq,
+                                   const float * __restrict__ wts, const int32_t * __restrict__ xq,
+                                   const float * __restrict__ xd, float * __restrict__ slot_out) {
+    const int u = (int) blockIdx.y;
+    if (u >= *d_n_uniq) { return; }
+    const int warp = (int) threadIdx.x >> 5, lane = (int) threadIdx.x & 31;
+    const int row0 = (int) blockIdx.x * 16 + warp;
+    if (row0 >= n_out) { return; }
+    const int  row1   = row0 + 8;
+    const bool has_r1 = (row1 < n_out);
+    const int       nb       = n_in >> 5;
+    const int32_t   eid      = uniq_eids[u];
+    const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
+    if (!exp_base) { return; }
+    const uint8_t * r0       = exp_base + (size_t) row0 * (size_t) nb * 17u;
+    const uint8_t * r1       = has_r1 ? (exp_base + (size_t) row1 * (size_t) nb * 17u) : r0;
+    const int       p0       = exp_off[u];
+    const int       p1       = exp_off[u + 1];
+    const int       blk_in_8 = lane >> 2;
+    const int       qword    = lane & 3;
+    for (int c0 = p0; c0 < p1; ++c0) {
+        nc_hip_moe_down_chunk_2r<1>(r0, r1, has_r1, row0, row1, nb, n_out, sorted_pairs, wts, c0, 1, lane, blk_in_8, qword, xq, xd, slot_out);
     }
 }
 #endif
@@ -32065,10 +32161,18 @@ class cuda_backend final : public backend {
         const int nbs   = std::min(grid_for((int) su.n_out, 8), std::max(1, w.n_sm * 4));
         const int gxm   = grid_for((int) Fx_, 16);
         const int max_u = std::min<int>((int) n_exp_, (int) k_);
-        shexp_up_moe_up_pair_kernel<<<nbs + gxm * max_u, 256, 0, st>>>(
-            su.q8_q, su.q8_d, w.ffn_in, w.buf_a, (int) su.n_out, (int) E_, nbs,
-            l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, (int) k_,
-            w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.lat_xq, w.lat_xd, w.exp_up, gxm);
+        static const bool moe_t1_fast = (env_flag("MAYA_NC_MOE_T1_FAST") == 1);
+        if (moe_t1_fast) {
+            shexp_up_moe_up_pair_t1_kernel<<<nbs + gxm * max_u, 256, 0, st>>>(
+                su.q8_q, su.q8_d, w.ffn_in, w.buf_a, (int) su.n_out, (int) E_, nbs,
+                l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, (int) k_,
+                w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.lat_xq, w.lat_xd, w.exp_up, gxm);
+        } else {
+            shexp_up_moe_up_pair_kernel<<<nbs + gxm * max_u, 256, 0, st>>>(
+                su.q8_q, su.q8_d, w.ffn_in, w.buf_a, (int) su.n_out, (int) E_, nbs,
+                l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, (int) k_,
+                w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.lat_xq, w.lat_xd, w.exp_up, gxm);
+        }
         NCCK(cudaGetLastError());
     }
 #endif
@@ -32092,12 +32196,26 @@ class cuda_backend final : public backend {
         }
         const int32_t * up_xq = t1_pre_ready ? w.lat_xq : w.xq;
         const float *   up_xd = t1_pre_ready ? w.lat_xd : w.xd;
+#if defined(MAYA_USE_HIP)
+        static const bool moe_t1_fast = (env_flag("MAYA_NC_MOE_T1_FAST") == 1);
+#else
+        constexpr bool moe_t1_fast = false;
+#endif
         if (skip_up && t1_pre_ready) {
             // done by shexp_up_moe_up_pair_kernel
         } else if (l.ffn_up_exps.type == T_MXFP4) {
-            moe_up_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) Fx_, grp_r), (unsigned) max_u, 1u), 256, 0, st>>>(
-                l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, (int) k_,
-                w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, up_xq, up_xd, w.exp_up);
+#if defined(MAYA_USE_HIP)
+            if (moe_t1_fast && T == 1) {
+                moe_up_mxfp4_t1_kernel<<<dim3((unsigned) grid_for((int) Fx_, grp_r), (unsigned) max_u, 1u), 256, 0, st>>>(
+                    l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, (int) k_,
+                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, up_xq, up_xd, w.exp_up);
+            } else
+#endif
+            {
+                moe_up_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) Fx_, grp_r), (unsigned) max_u, 1u), 256, 0, st>>>(
+                    l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, (int) k_,
+                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, up_xq, up_xd, w.exp_up);
+            }
             NCCK(cudaGetLastError());
         } else {
             iq_gpu_launch_moe_up_grouped_dp4a(
@@ -32110,10 +32228,20 @@ class cuda_backend final : public backend {
             w.exp_up, (int) Fx_, w.xq, w.xd, (int) Fx_, w.ov_rids, l.up_table_d);
         NCCK(cudaGetLastError());
         if (l.ffn_down_exps.type == T_MXFP4) {
-            moe_down_slot_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) L_, grp_r), (unsigned) max_u, 1u), 256, 0, st>>>(
-                l.ffn_down_exps.d, l.dn_table_d, l.ffn_down_exps.expert_stride, (int) Fx_, (int) L_,
-                w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.ov_rwts,
-                w.xq, w.xd, w.buf_a);
+#if defined(MAYA_USE_HIP)
+            if (moe_t1_fast && T == 1) {
+                moe_down_slot_mxfp4_t1_kernel<<<dim3((unsigned) grid_for((int) L_, grp_r), (unsigned) max_u, 1u), 256, 0, st>>>(
+                    l.ffn_down_exps.d, l.dn_table_d, l.ffn_down_exps.expert_stride, (int) Fx_, (int) L_,
+                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.ov_rwts,
+                    w.xq, w.xd, w.buf_a);
+            } else
+#endif
+            {
+                moe_down_slot_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) L_, grp_r), (unsigned) max_u, 1u), 256, 0, st>>>(
+                    l.ffn_down_exps.d, l.dn_table_d, l.ffn_down_exps.expert_stride, (int) Fx_, (int) L_,
+                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.ov_rwts,
+                    w.xq, w.xd, w.buf_a);
+            }
             NCCK(cudaGetLastError());
         } else {
             iq_gpu_launch_moe_down_grouped_dp4a(
