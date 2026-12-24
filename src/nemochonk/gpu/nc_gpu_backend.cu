@@ -6783,6 +6783,7 @@ __global__ void gdp_norm_qk_128_kernel(float * __restrict__ conv, int G, int ch)
     }
 }
 
+template <bool FMA = false>
 __global__ void gdp_step_reg_batch_kernel(const float * __restrict__ conv, const float * __restrict__ decay_log,
                                           const float * __restrict__ beta_log, const float * __restrict__ ssm_a,
                                           const float * __restrict__ dt_bias, float * __restrict__ S,
@@ -6842,13 +6843,13 @@ __global__ void gdp_step_reg_batch_kernel(const float * __restrict__ conv, const
             for (int j = 0; j < 4; ++j) {
                 const int rr = row_base + warp + j * 4;
                 if (rr < Vh) {
-                    float u = r[j].x * k4.x + r[j].y * k4.y + r[j].z * k4.z + r[j].w * k4.w;
+                    float u = nc_fma_opt<FMA>(r[j].w, k4.w, nc_fma_opt<FMA>(r[j].z, k4.z, nc_fma_opt<FMA>(r[j].y, k4.y, r[j].x * k4.x)));
                     u = nc_warp_sum(u);
                     const float delta = b * (vraw[rr] - u);
-                    r[j].x += delta * k4.x;
-                    r[j].y += delta * k4.y;
-                    r[j].z += delta * k4.z;
-                    r[j].w += delta * k4.w;
+                    r[j].x = nc_fma_opt<FMA>(delta, k4.x, r[j].x);
+                    r[j].y = nc_fma_opt<FMA>(delta, k4.y, r[j].y);
+                    r[j].z = nc_fma_opt<FMA>(delta, k4.z, r[j].z);
+                    r[j].w = nc_fma_opt<FMA>(delta, k4.w, r[j].w);
                 }
             }
             __syncthreads();
@@ -6862,7 +6863,7 @@ __global__ void gdp_step_reg_batch_kernel(const float * __restrict__ conv, const
         for (int j = 0; j < 4; ++j) {
             const int rr = row_base + warp + j * 4;
             if (rr < Vh) {
-                float ov = r[j].x * q4.x + r[j].y * q4.y + r[j].z * q4.z + r[j].w * q4.w;
+                float ov = nc_fma_opt<FMA>(r[j].w, q4.w, nc_fma_opt<FMA>(r[j].z, q4.z, nc_fma_opt<FMA>(r[j].y, q4.y, r[j].x * q4.x)));
                 ov = nc_warp_sum(ov);
                 if (lane == 0) { ot[rr] = ov; }
                 if (vw4) { vw4[rr * 32 + lane] = r[j]; }
@@ -20823,6 +20824,10 @@ struct DevCtx {
     // Multi-bank ring VRAM staging for hybrid GPU+CPU prefill of heavy RAM-resident experts
     static constexpr int kStageMaxBanks = 8;
     static constexpr int kStageBatch    = 8;
+    static int stage_batch() {
+        static const int sb = (env_flag("MAYA_NC_STAGE_BATCH16") == 1) ? 16 : kStageBatch;
+        return sb;
+    }
     int          stage_banks = 0;
     uint8_t *    stage_up_d[kStageMaxBanks] = {};
     uint8_t *    stage_dn_d[kStageMaxBanks] = {};
@@ -21683,6 +21688,26 @@ class cuda_backend final : public backend {
         // prefill stage banks, which come out of free VRAM after the workspace.
         auto pooled_ws_extra_b = [&](int bm) -> uint64_t {
             auto align64 = [](uint64_t n) -> uint64_t { return (n + 63u) & ~uint64_t(63u); };
+#if defined(MAYA_USE_HIP)
+            static const bool slim_ws_p = (env_flag("MAYA_NC_SLIM_WS") == 1);
+            bool all_mxfp4_p = (n_exp_ > 0 && n_exp_ <= 512 && (L_ % 32) == 0 && (Fx_ % 128) == 0);
+            if (all_mxfp4_p) {
+                for (const auto & ml : m_.layers) {
+                    if (ml.ffn == ffn_kind::moe &&
+                        (!ml.ffn_up_exps || !ml.ffn_down_exps ||
+                         ml.ffn_up_exps->type != T_MXFP4 || ml.ffn_down_exps->type != T_MXFP4)) {
+                        all_mxfp4_p = false;
+                        break;
+                    }
+                }
+            }
+            const bool slim_exp_p = slim_ws_p && !devs_[0].has_wmma && nc_moe_tiled_on() &&
+                                    (env_flag("MAYA_NC_MOE_Q8_EPI") == 1) && all_mxfp4_p;
+            const bool drop_x16_p = slim_ws_p && !devs_[0].has_wmma;
+#else
+            const bool slim_exp_p = false;
+            const bool drop_x16_p = false;
+#endif
             auto ws_fl = [&](int b) -> uint64_t {
                 const uint64_t B   = (uint64_t) b;
                 const uint64_t ch  = (uint64_t) std::max<int64_t>(hp.gdp_channels(), 1);
@@ -21703,11 +21728,14 @@ class cuda_backend final : public backend {
                                        align64(B * (uint64_t) D_) + align64(B * (uint64_t) Vd_) +
                                        align64(B * (uint64_t) (H_ * Vd_));
                 const uint64_t moe_base = align64(B * buf_sz) + 2u * align64(B * (uint64_t) L_);
-                const uint64_t moe_c1 = align64(B * kk * (uint64_t) Fx_) + align64(B * (uint64_t) L_) +
+                const uint64_t exp_up_p = slim_exp_p ? (std::min<uint64_t>(B, 32u) * kk * (uint64_t) Fx_)
+                                                     : (B * kk * (uint64_t) Fx_);
+                const uint64_t moe_c1 = align64(exp_up_p) + align64(B * (uint64_t) L_) +
                                         align64(B * (uint64_t) std::max<uint32_t>(1, n_exp_)) + 3u * align64(B * kk);
                 const uint64_t moe_c2 = align64(B * (uint64_t) E_);
                 const uint64_t scr = std::max({gdp_fl, sp_fl, moe_base + std::max(moe_c1, moe_c2)});
-                return B * (uint64_t) (S_ + 4u + (S_ < 2u ? 1u : 0u)) * (uint64_t) E_ + B * ((x16_max_in + 1u) / 2u) +
+                const uint64_t x16_p = drop_x16_p ? 0u : (B * ((x16_max_in + 1u) / 2u));
+                return B * (uint64_t) (S_ + 4u + (S_ < 2u ? 1u : 0u)) * (uint64_t) E_ + x16_p +
                        scr + B * ((uint64_t) L_ + 2u * kk) + B * (q8_max_in / 4u + q8_max_in / 32u) + B * 2u +
                        B * ((uint64_t) L_ / 4u + (uint64_t) L_ / 32u);
             };
@@ -24294,16 +24322,38 @@ class cuda_backend final : public backend {
                                                                   (int64_t) std::max<uint32_t>(1, k_) * fx_w, 128});
             const size_t x16_max_in = (size_t) std::max<int64_t>({2 * E_, h_w * Vd_, fd_w, fx_w, L_, 128});
             const bool   moe_wmma   = dev_uses_moe_wmma(di_idx, fx_w);
+#if defined(MAYA_USE_HIP)
+            static const bool slim_ws_on = (env_flag("MAYA_NC_SLIM_WS") == 1);
+            bool all_mxfp4_moe = (n_exp_ > 0 && n_exp_ <= 512 && (L_ % 32) == 0 && (Fx_ % 128) == 0);
+            if (all_mxfp4_moe) {
+                for (const auto & ml : m_.layers) {
+                    if (ml.ffn == ffn_kind::moe &&
+                        (!ml.ffn_up_exps || !ml.ffn_down_exps ||
+                         ml.ffn_up_exps->type != T_MXFP4 || ml.ffn_down_exps->type != T_MXFP4)) {
+                        all_mxfp4_moe = false;
+                        break;
+                    }
+                }
+            }
+            const bool slim_exp_up = slim_ws_on && !d.has_wmma && !tp_ && nc_moe_tiled_on() &&
+                                     (env_flag("MAYA_NC_MOE_Q8_EPI") == 1) && all_mxfp4_moe;
+            const bool drop_x16    = slim_ws_on && !d.has_wmma;
+#else
+            const bool slim_exp_up = false;
+            const bool drop_x16    = false;
+#endif
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
             const bool   slim_q8    = moe_wmma && !use_vram_stage_ && !mixed_helper_;
 #else
             const bool   slim_q8    = false;
 #endif
             const int    q8_cap     = slim_q8 ? std::min(bm, 32) : bm;
-            const size_t exp_up_fl  = moe_wmma
-                ? std::max<size_t>(((size_t) bm * std::max<uint32_t>(1, k_) * (size_t) fx_w + 1u) / 2u,
-                                   (size_t) std::min(bm, 32) * std::max<uint32_t>(1, k_) * (size_t) fx_w)
-                : (size_t) bm * std::max<uint32_t>(1, k_) * (size_t) fx_w;
+            const size_t exp_up_fl  = slim_exp_up
+                ? (size_t) std::min(bm, 32) * std::max<uint32_t>(1, k_) * (size_t) fx_w
+                : (moe_wmma
+                    ? std::max<size_t>(((size_t) bm * std::max<uint32_t>(1, k_) * (size_t) fx_w + 1u) / 2u,
+                                       (size_t) std::min(bm, 32) * std::max<uint32_t>(1, k_) * (size_t) fx_w)
+                    : (size_t) bm * std::max<uint32_t>(1, k_) * (size_t) fx_w);
             const size_t qkv_fl = align64((size_t) bm * qkv_sz);
             const size_t wy_raw = (gdp_count_ > 0 && K_ == 128 && Vh_ <= 64)
                 ? align64(std::min<size_t>((size_t) ((bm + kGdpWyCT - 1) / kGdpWyCT), (size_t) gdp_wy_wave_) *
@@ -24325,7 +24375,7 @@ class cuda_backend final : public backend {
                                     3u * align64((size_t) bm * std::max<uint32_t>(1, k_));
             const size_t moe_c2   = align64((size_t) bm * E_);
             const size_t scr_fl   = std::max({gdp_fl, sp_fl, moe_base + std::max(moe_c1, moe_c2)});
-            const size_t x16_fl   = (size_t) bm * ((x16_max_in + 1u) / 2u);
+            const size_t x16_fl   = drop_x16 ? 0u : (size_t) bm * ((x16_max_in + 1u) / 2u);
             const size_t dma_el   = tp_ ? (size_t) bm * (size_t) std::max<int64_t>({L_ + E_, E_, 1}) : 0u;
             const size_t dma_el1  = tp_ ? (size_t) bm * (size_t) std::max<int64_t>({L_, E_, 1}) : 0u;
             const size_t dma_fl   = ((dma_el + 3u) / 4u) * 2u;
@@ -24713,10 +24763,32 @@ class cuda_backend final : public backend {
 #else
             const int lat_q8_cap    = 1;
 #endif
-            const size_t exp_up_fl  = moe_wmma
-                ? std::max<size_t>(((size_t) batch_max_ * std::max<uint32_t>(1, k_) * (size_t) fx_w + 1u) / 2u,
-                                   (size_t) std::min(batch_max_, 32) * std::max<uint32_t>(1, k_) * (size_t) fx_w)
-                : (size_t) batch_max_ * std::max<uint32_t>(1, k_) * (size_t) fx_w;
+#if defined(MAYA_USE_HIP)
+            static const bool slim_ws_alloc = (env_flag("MAYA_NC_SLIM_WS") == 1);
+            bool all_mxfp4_moe_alloc = (n_exp_ > 0 && n_exp_ <= 512 && (L_ % 32) == 0 && (Fx_ % 128) == 0);
+            if (all_mxfp4_moe_alloc) {
+                for (const auto & ml : m_.layers) {
+                    if (ml.ffn == ffn_kind::moe &&
+                        (!ml.ffn_up_exps || !ml.ffn_down_exps ||
+                         ml.ffn_up_exps->type != T_MXFP4 || ml.ffn_down_exps->type != T_MXFP4)) {
+                        all_mxfp4_moe_alloc = false;
+                        break;
+                    }
+                }
+            }
+            const bool slim_exp_up_alloc = slim_ws_alloc && !d.has_wmma && !tp_ && nc_moe_tiled_on() &&
+                                           (env_flag("MAYA_NC_MOE_Q8_EPI") == 1) && all_mxfp4_moe_alloc;
+            const bool drop_x16_alloc    = slim_ws_alloc && !d.has_wmma;
+#else
+            const bool slim_exp_up_alloc = false;
+            const bool drop_x16_alloc    = false;
+#endif
+            const size_t exp_up_fl  = slim_exp_up_alloc
+                ? (size_t) std::min(batch_max_, 32) * std::max<uint32_t>(1, k_) * (size_t) fx_w
+                : (moe_wmma
+                    ? std::max<size_t>(((size_t) batch_max_ * std::max<uint32_t>(1, k_) * (size_t) fx_w + 1u) / 2u,
+                                       (size_t) std::min(batch_max_, 32) * std::max<uint32_t>(1, k_) * (size_t) fx_w)
+                    : (size_t) batch_max_ * std::max<uint32_t>(1, k_) * (size_t) fx_w);
             cudaSetDevice(d.runtime);
             Workspace & w = d.ws;
 #if defined(MAYA_USE_SYCL)
@@ -24951,8 +25023,8 @@ class cuda_backend final : public backend {
             w.xd = w.take((size_t) q8_batch_cap * (q8_max_in / 32u));
             w.lat_xd = w.take((size_t) lat_q8_cap * std::max<size_t>(1u, (size_t) L_ / 32u));
 #endif
-            w.x16_scale = w.take((size_t) batch_max_);
-            const size_t x16_floats = (size_t) batch_max_ * ((x16_max_in + 1u) / 2u);
+            w.x16_scale = drop_x16_alloc ? nullptr : w.take((size_t) batch_max_);
+            const size_t x16_floats = drop_x16_alloc ? 0u : (size_t) batch_max_ * ((x16_max_in + 1u) / 2u);
             const size_t dma_elems  = tp_ ? (size_t) batch_max_ * (size_t) std::max<int64_t>({L_ + E_, E_, 1}) : 0u;
             const size_t dma_elems1 = tp_ ? (size_t) batch_max_ * (size_t) std::max<int64_t>({L_, E_, 1}) : 0u;
             const size_t dma_f4     = (dma_elems + 3u) / 4u;
@@ -24960,7 +25032,7 @@ class cuda_backend final : public backend {
             const size_t dma_blks   = (dma_elems + 255u) / 256u;
             const size_t dma_blks1  = (dma_elems1 + 255u) / 256u;
             // Keep x16 and ping-pong ar_dma_d[0..1] disjoint so GEMM/MoE and DMA AllReduce overlap concurrently.
-            w.x16 = reinterpret_cast<__half *>(w.take(x16_floats));
+            w.x16 = drop_x16_alloc ? nullptr : reinterpret_cast<__half *>(w.take(x16_floats));
             w.idx_score_stride = (int) ((n_ctx_ + 3u) & ~3u);
             w.idx_batch_cap    = idx_batch_max_;
             w.mqa_batch_cap    = mqa_cap_for(batch_max_, idx_batch_max_);
@@ -25773,9 +25845,11 @@ class cuda_backend final : public backend {
                     if (mtp_layer_.up_stride > up_st) { up_st = mtp_layer_.up_stride; }
                     if (mtp_layer_.dn_stride > dn_st) { dn_st = mtp_layer_.dn_stride; }
                 }
-                const uint64_t bank_up_b = (uint64_t) DevCtx::kStageBatch * up_st;
-                const uint64_t bank_dn_b = (uint64_t) DevCtx::kStageBatch * dn_st;
+                const int sb = DevCtx::stage_batch();
+                const uint64_t bank_up_b = (uint64_t) sb * up_st;
+                const uint64_t bank_dn_b = (uint64_t) sb * dn_st;
                 const uint64_t bank_tot_b = bank_up_b + bank_dn_b;
+                const int max_ring_banks = std::max(2, std::min(DevCtx::kStageMaxBanks, 64 / sb));
                 int max_dev_banks = 0;
                 for (size_t di_idx = 0; di_idx < devs_.size(); ++di_idx) {
                     bool dev_has_ram = false;
@@ -25791,15 +25865,15 @@ class cuda_backend final : public backend {
                     size_t f = 0, t = 0;
                     if (cudaMemGetInfo(&f, &t) != cudaSuccess) { continue; }
                     int nb = 0;
-                    if (f >= 8ull * bank_tot_b + (208ull << 20))      { nb = 8; }
-                    else if (f >= 4ull * bank_tot_b + (144ull << 20)) { nb = 4; }
-                    else if (f >= 2ull * bank_tot_b + (96ull << 20))  { nb = 2; }
+                    if (max_ring_banks >= 8 && f >= 8ull * bank_tot_b + (208ull << 20))      { nb = 8; }
+                    else if (max_ring_banks >= 4 && f >= 4ull * bank_tot_b + (144ull << 20)) { nb = 4; }
+                    else if (f >= 2ull * bank_tot_b + (96ull << 20))                         { nb = 2; }
                     if (nb == 0) { continue; }
                     bool ok = true;
                     for (int b = 0; b < nb; ++b) {
                         if (cudaMalloc(&d.stage_up_d[b], (size_t) bank_up_b) != cudaSuccess ||
                             cudaMalloc(&d.stage_dn_d[b], (size_t) bank_dn_b) != cudaSuccess ||
-                            cudaMalloc(&d.stage_meta_d[b], 32u * sizeof(int32_t)) != cudaSuccess) {
+                            cudaMalloc(&d.stage_meta_d[b], 64u * sizeof(int32_t)) != cudaSuccess) {
                             if (d.stage_up_d[b]) { cudaFree(d.stage_up_d[b]); d.stage_up_d[b] = nullptr; }
                             if (d.stage_dn_d[b]) { cudaFree(d.stage_dn_d[b]); d.stage_dn_d[b] = nullptr; }
                             if (d.stage_meta_d[b]) { cudaFree(d.stage_meta_d[b]); d.stage_meta_d[b] = nullptr; }
@@ -25825,7 +25899,7 @@ class cuda_backend final : public backend {
                     for (int b = 0; b < max_dev_banks; ++b) {
                         if (cudaHostAlloc(&h_stage_up_[b], (size_t) bank_up_b, cudaHostAllocPortable) != cudaSuccess ||
                             cudaHostAlloc(&h_stage_dn_[b], (size_t) bank_dn_b, cudaHostAllocPortable) != cudaSuccess ||
-                            cudaHostAlloc(&h_stage_meta_[b], 32u * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess) {
+                            cudaHostAlloc(&h_stage_meta_[b], 64u * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess) {
                             if (h_stage_up_[b]) { cudaFreeHost(h_stage_up_[b]); h_stage_up_[b] = nullptr; }
                             if (h_stage_dn_[b]) { cudaFreeHost(h_stage_dn_[b]); h_stage_dn_[b] = nullptr; }
                             if (h_stage_meta_[b]) { cudaFreeHost(h_stage_meta_[b]); h_stage_meta_[b] = nullptr; }
@@ -25994,8 +26068,8 @@ class cuda_backend final : public backend {
                                     d.pcie_gbps = exp_bytes / (per_exp_us * 1e3);
                                 }
                                 g.cost.gpu_us_per_exp      = std::max(50.0, per_exp_us);
-                                g.cost.ring_experts        = probe_banks * DevCtx::kStageBatch;
-                                g.cost.batch_experts       = DevCtx::kStageBatch;
+                                g.cost.ring_experts        = probe_banks * sb;
+                                g.cost.batch_experts       = sb;
                                 g.cost.gpu_wmma_us_per_exp = 160.0;
                                 g.cost.head_us_per_tok     = 0.0;
                                 g.cost.cpu_us_per_exp      = 0.0;
@@ -26003,15 +26077,15 @@ class cuda_backend final : public backend {
                                 continue;
                             }
                             cudaSetDevice(d.runtime);
-                            const int n_exp_rep = probe_banks * DevCtx::kStageBatch;
+                            const int n_exp_rep = probe_banks * sb;
                             static const bool pin_direct_p = env_flag("MAYA_NC_PIN_DIRECT") != 0;
                             const bool probe_direct = pin_direct_p && pl->ram_pinned && pl->ram_n_parts == 1;
                             auto run_gpu_stage_probe = [&]() {
                                 for (int b = 0; b < probe_banks; ++b) {
                                     if (probe_direct) {
                                         // The arena is page-locked: time the direct DMA the prompt's staging uses.
-                                        for (int i = 0; i < DevCtx::kStageBatch; ++i) {
-                                            const size_t rslot = (size_t) ((b * DevCtx::kStageBatch + i) % (int) pl->n_ram);
+                                        for (int i = 0; i < sb; ++i) {
+                                            const size_t rslot = (size_t) ((b * sb + i) % (int) pl->n_ram);
                                             NCCK(cudaMemcpyAsync(d.stage_up_d[b] + (size_t) i * pl->up_stride,
                                                                  pl->up_ram_parts[0] + rslot * pl->up_part_stride, pl->up_stride,
                                                                  cudaMemcpyHostToDevice, d.copy_h2d_stream));
@@ -26021,8 +26095,8 @@ class cuda_backend final : public backend {
                                         }
                                         continue;
                                     }
-                                    for (int i = 0; i < DevCtx::kStageBatch; ++i) {
-                                        const int32_t rslot = (int32_t) ((b * DevCtx::kStageBatch + i) % (int) pl->n_ram);
+                                    for (int i = 0; i < sb; ++i) {
+                                        const int32_t rslot = (int32_t) ((b * sb + i) % (int) pl->n_ram);
                                         uint8_t * dst_up = h_stage_up_[b] + (size_t) i * (size_t) pl->up_stride;
                                         uint8_t * dst_dn = h_stage_dn_[b] + (size_t) i * (size_t) pl->dn_stride;
                                         for (int X = 0; X < pl->ram_n_parts; ++X) {
@@ -26035,10 +26109,10 @@ class cuda_backend final : public backend {
                                         }
                                     }
                                     NCCK(cudaMemcpyAsync(d.stage_up_d[b], h_stage_up_[b],
-                                                         (size_t) DevCtx::kStageBatch * (size_t) pl->up_stride,
+                                                         (size_t) sb * (size_t) pl->up_stride,
                                                          cudaMemcpyHostToDevice, d.copy_h2d_stream));
                                     NCCK(cudaMemcpyAsync(d.stage_dn_d[b], h_stage_dn_[b],
-                                                         (size_t) DevCtx::kStageBatch * (size_t) pl->dn_stride,
+                                                         (size_t) sb * (size_t) pl->dn_stride,
                                                          cudaMemcpyHostToDevice, d.copy_h2d_stream));
                                 }
                                 NCCK(cudaStreamSynchronize(d.copy_h2d_stream));
@@ -26058,8 +26132,8 @@ class cuda_backend final : public backend {
                                 d.pcie_gbps = (double) (pl->up_stride + pl->dn_stride) / (per_exp_us * 1e3);
                             }
                             g.cost.gpu_us_per_exp = std::max(50.0, per_exp_us);
-                            g.cost.ring_experts   = probe_banks * DevCtx::kStageBatch;
-                            g.cost.batch_experts  = DevCtx::kStageBatch;
+                            g.cost.ring_experts   = probe_banks * sb;
+                            g.cost.batch_experts  = sb;
                             // Measure staged GPU WMMA compute cost per expert once at load time (frozen for session)
                             {
                                 const bool g_any_iq = (pl->ffn_up_exps.type != T_MXFP4 || pl->ffn_down_exps.type != T_MXFP4);
@@ -26078,10 +26152,10 @@ class cuda_backend final : public backend {
                                     d.ws.has_wmma && (!g_any_iq || ((L_ % 256) == 0 && (Fx_ % 256) == 0));
 #endif
                                 if (probe_wmma_ok && d.stream) {
-                                    constexpr int kOffPos   = DevCtx::kStageBatch;
-                                    constexpr int kNuniqPos = 2 * DevCtx::kStageBatch + 1;
-                                    constexpr size_t kMetaInts = (size_t) (2 * DevCtx::kStageBatch + 2);
-                                    const int bc      = DevCtx::kStageBatch;
+                                    const int kOffPos   = sb;
+                                    const int kNuniqPos = 2 * sb + 1;
+                                    const size_t kMetaInts = (size_t) (2 * sb + 2);
+                                    const int bc      = sb;
                                     const int T_wp    = std::min<int>(batch_max_, 128);
                                     const int k_eff   = (int) std::max<uint32_t>(1u, k_);
                                     const int n_p_max = T_wp * k_eff;
@@ -26110,8 +26184,33 @@ class cuda_backend final : public backend {
                                     auto run_wmma_probe = [&]() {
                                         if (probe_dp4a) {
                                             // Same launches as the staged dp4a path in the prompt's MoE (stage_enqueue_batch).
-                                            const bool probe_tiled = nc_moe_tiled_on() && (L_ % 32) == 0 && (Fx_ % 32) == 0;
-                                            if (probe_tiled) {
+                                            const bool probe_tiled  = nc_moe_tiled_on() && (L_ % 32) == 0 && (Fx_ % 32) == 0;
+                                            const bool probe_q8_epi = probe_tiled && (env_flag("MAYA_NC_MOE_Q8_EPI") == 1) && (Fx_ % 128) == 0;
+                                            static const bool p_fma  = (env_flag("MAYA_NC_PREFILL_FMA") == 1);
+                                            static const bool p_ft   = (env_flag("MAYA_NC_Q8_FAST_TILE") == 1);
+                                            static const bool p_fast = (env_flag("MAYA_NC_PREFILL_FAST") == 1);
+                                            if (probe_q8_epi && nc_moe_t8_on() && (Fx_ % 256) == 0) {
+                                                const dim3 mg((unsigned) (Fx_ / 256), nc_moe_tiled_grid_y(n_p, bc), 1u);
+                                                if (p_fma && p_ft) {
+                                                    moe_mxfp4_grouped_tiled8_kernel<false, true, true, true><<<mg, 256, 0, d.stream>>>(
+                                                        d.stage_up_d[0], nullptr, pl->up_stride, (int) L_, (int) Fx_, (int) k_,
+                                                        d.stage_meta_d[0], d.stage_meta_d[0] + kOffPos, d.ws.moe_sorted_pairs,
+                                                        d.stage_meta_d[0] + kNuniqPos, nullptr, reinterpret_cast<const int8_t *>(d.ws.lat_xq),
+                                                        d.ws.lat_xd, nullptr, reinterpret_cast<int8_t *>(d.ws.xq), d.ws.xd);
+                                                } else {
+                                                    moe_mxfp4_grouped_tiled8_kernel<false, true, false, false><<<mg, 256, 0, d.stream>>>(
+                                                        d.stage_up_d[0], nullptr, pl->up_stride, (int) L_, (int) Fx_, (int) k_,
+                                                        d.stage_meta_d[0], d.stage_meta_d[0] + kOffPos, d.ws.moe_sorted_pairs,
+                                                        d.stage_meta_d[0] + kNuniqPos, nullptr, reinterpret_cast<const int8_t *>(d.ws.lat_xq),
+                                                        d.ws.lat_xd, nullptr, reinterpret_cast<int8_t *>(d.ws.xq), d.ws.xd);
+                                                }
+                                            } else if (probe_q8_epi) {
+                                                moe_mxfp4_grouped_tiled_kernel<false, true><<<dim3((unsigned) ((Fx_ + 127) / 128), nc_moe_tiled_grid_y(n_p, bc), 1u), 256, 0, d.stream>>>(
+                                                    d.stage_up_d[0], nullptr, pl->up_stride, (int) L_, (int) Fx_, (int) k_,
+                                                    d.stage_meta_d[0], d.stage_meta_d[0] + kOffPos, d.ws.moe_sorted_pairs,
+                                                    d.stage_meta_d[0] + kNuniqPos, nullptr, reinterpret_cast<const int8_t *>(d.ws.lat_xq),
+                                                    d.ws.lat_xd, nullptr, reinterpret_cast<int8_t *>(d.ws.xq), d.ws.xd);
+                                            } else if (probe_tiled) {
                                                 moe_mxfp4_grouped_tiled_kernel<false><<<dim3((unsigned) ((Fx_ + 127) / 128), nc_moe_tiled_grid_y(n_p, bc), 1u), 256, 0, d.stream>>>(
                                                     d.stage_up_d[0], nullptr, pl->up_stride, (int) L_, (int) Fx_, (int) k_,
                                                     d.stage_meta_d[0], d.stage_meta_d[0] + kOffPos, d.ws.moe_sorted_pairs,
@@ -26123,9 +26222,26 @@ class cuda_backend final : public backend {
                                                     d.stage_meta_d[0], d.stage_meta_d[0] + kOffPos, d.ws.moe_sorted_pairs,
                                                     d.stage_meta_d[0] + kNuniqPos, d.ws.lat_xq, d.ws.lat_xd, d.ws.exp_up);
                                             }
-                                            quant_x_q8_indexed_kernel<<<dim3((unsigned) grid_for((int) (Fx_ >> 5), 8), (unsigned) n_p, 1u), 256, 0, d.stream>>>(
-                                                d.ws.exp_up, (int) Fx_, d.ws.moe_sorted_pairs, n_p, d.ws.xq, d.ws.xd, (int) Fx_);
-                                            if (probe_tiled) {
+                                            if (!probe_q8_epi) {
+                                                quant_x_q8_indexed_kernel<<<dim3((unsigned) grid_for((int) (Fx_ >> 5), 8), (unsigned) n_p, 1u), 256, 0, d.stream>>>(
+                                                    d.ws.exp_up, (int) Fx_, d.ws.moe_sorted_pairs, n_p, d.ws.xq, d.ws.xd, (int) Fx_);
+                                            }
+                                            if (probe_tiled && p_fast && (L_ % 128) == 0) {
+                                                const dim3 mg128((unsigned) ((L_ + 127) / 128), nc_moe_tiled_grid_y(n_p, bc), 1u);
+                                                if (p_fma) {
+                                                    moe_mxfp4_grouped_tiled_kernel<true, false, true, true><<<mg128, 256, 0, d.stream>>>(
+                                                        d.stage_dn_d[0], nullptr, pl->dn_stride, (int) Fx_, (int) L_, (int) k_,
+                                                        d.stage_meta_d[0], d.stage_meta_d[0] + kOffPos, d.ws.moe_sorted_pairs,
+                                                        d.stage_meta_d[0] + kNuniqPos, d.ws.router_wts, reinterpret_cast<const int8_t *>(d.ws.xq),
+                                                        d.ws.xd, d.ws.buf_a);
+                                                } else {
+                                                    moe_mxfp4_grouped_tiled_kernel<true, false, false, true><<<mg128, 256, 0, d.stream>>>(
+                                                        d.stage_dn_d[0], nullptr, pl->dn_stride, (int) Fx_, (int) L_, (int) k_,
+                                                        d.stage_meta_d[0], d.stage_meta_d[0] + kOffPos, d.ws.moe_sorted_pairs,
+                                                        d.stage_meta_d[0] + kNuniqPos, d.ws.router_wts, reinterpret_cast<const int8_t *>(d.ws.xq),
+                                                        d.ws.xd, d.ws.buf_a);
+                                                }
+                                            } else if (probe_tiled) {
                                                 moe_mxfp4_grouped_tiled_kernel<true><<<dim3((unsigned) ((L_ + 127) / 128), nc_moe_tiled_grid_y(n_p, bc), 1u), 256, 0, d.stream>>>(
                                                     d.stage_dn_d[0], nullptr, pl->dn_stride, (int) Fx_, (int) L_, (int) k_,
                                                     d.stage_meta_d[0], d.stage_meta_d[0] + kOffPos, d.ws.moe_sorted_pairs,
@@ -31350,9 +31466,16 @@ class cuda_backend final : public backend {
                 }
             } else {
 #if defined(MAYA_USE_HIP)
-                gdp_step_reg_batch_kernel<<<dim3((unsigned) G_, (unsigned) grid_for((int) Vh_, 16), 1u), 128, 0, st>>>(
-                    w.conv, w.decay, w.beta, l.ssm_a, l.ssm_dt, gs.s, w.o_all, (int) G_, (int) Vh_, T,
-                    save_vw ? vw.s : nullptr, 0);
+                static const bool dec_fma = (env_flag("MAYA_NC_DECODE_FMA") == 1);
+                if (dec_fma) {
+                    gdp_step_reg_batch_kernel<true><<<dim3((unsigned) G_, (unsigned) grid_for((int) Vh_, 16), 1u), 128, 0, st>>>(
+                        w.conv, w.decay, w.beta, l.ssm_a, l.ssm_dt, gs.s, w.o_all, (int) G_, (int) Vh_, T,
+                        save_vw ? vw.s : nullptr, 0);
+                } else {
+                    gdp_step_reg_batch_kernel<false><<<dim3((unsigned) G_, (unsigned) grid_for((int) Vh_, 16), 1u), 128, 0, st>>>(
+                        w.conv, w.decay, w.beta, l.ssm_a, l.ssm_dt, gs.s, w.o_all, (int) G_, (int) Vh_, T,
+                        save_vw ? vw.s : nullptr, 0);
+                }
 #else
                 const unsigned gy = (Vh_ == 64) ? (T >= 32 ? 8u : 4u) : 1u;
 #if defined(MAYA_USE_SYCL)
@@ -33749,14 +33872,15 @@ class cuda_backend final : public backend {
                                      cudaMemcpyHostToDevice, st));
             }
             // 5. Run deep-ring GPU PCIe DMA -> WMMA staging AND CPU INT8 RAM experts 100% IN PARALLEL!
-            constexpr int kOffPos  = DevCtx::kStageBatch;
-            constexpr int kNuniqPos = 2 * DevCtx::kStageBatch + 1;
-            constexpr size_t kMetaInts = (size_t) (2 * DevCtx::kStageBatch + 2);
+            const int sb = DevCtx::stage_batch();
+            const int kOffPos  = sb;
+            const int kNuniqPos = 2 * sb + 1;
+            const size_t kMetaInts = (size_t) (2 * sb + 2);
             const int n_banks = std::max(2, d.stage_banks);
             auto stage_enqueue_batch = [&](int b, bool parallel_copy) {
-                const int bc   = std::min(DevCtx::kStageBatch, n_stage_u - b);
-                const int bank = (b / DevCtx::kStageBatch) % n_banks;
-                const bool wrapped = (b >= n_banks * DevCtx::kStageBatch);
+                const int bc   = std::min(sb, n_stage_u - b);
+                const int bank = (b / sb) % n_banks;
+                const bool wrapped = (b >= n_banks * sb);
                 if (wrapped) {
                     // Host only waits for PCIe DMA to finish reading h_stage_up_[bank] (never blocked on GPU WMMA!).
                     NCCK(cudaEventSynchronize(d.ev_stage_h2d[bank]));
@@ -34056,16 +34180,16 @@ class cuda_backend final : public backend {
             }
             auto run_stage_feeder = [&](int start_b) {
                 cudaSetDevice(d.runtime);
-                for (int b = start_b; b < n_stage_u; b += DevCtx::kStageBatch) {
+                for (int b = start_b; b < n_stage_u; b += sb) {
                     stage_enqueue_batch(b, /*parallel_copy=*/(n_cpu_u == 0));
                 }
             };
 
             std::thread stage_th;
             std::exception_ptr stage_err;
-            if (n_stage_u > DevCtx::kStageBatch && n_cpu_u > 0) {
+            if (n_stage_u > sb && n_cpu_u > 0) {
                 stage_th = std::thread([&]() {
-                    try { run_stage_feeder(DevCtx::kStageBatch); }
+                    try { run_stage_feeder(sb); }
                     catch (...) { stage_err = std::current_exception(); }
                 });
             }
@@ -34098,7 +34222,7 @@ class cuda_backend final : public backend {
                     stage_th.join();
                     if (stage_err) { std::rethrow_exception(stage_err); }
                 } else {
-                    run_stage_feeder(DevCtx::kStageBatch);
+                    run_stage_feeder(sb);
                 }
             }
 #endif
@@ -36746,9 +36870,16 @@ class cuda_backend final : public backend {
                 }
             } else {
 #if defined(MAYA_USE_HIP)
-                gdp_step_reg_batch_kernel<<<dim3((unsigned) sh.g_n, (unsigned) grid_for((int) Vh_, 16), 1u), 128, 0, st>>>(
-                    w.conv, w.decay, w.beta, l.ssm_a, l.ssm_dt, gs.s, w.o_all, (int) sh.g_n, (int) Vh_, T,
-                    save_vw ? vw.s : nullptr, 0);
+                static const bool dec_fma = (env_flag("MAYA_NC_DECODE_FMA") == 1);
+                if (dec_fma) {
+                    gdp_step_reg_batch_kernel<true><<<dim3((unsigned) sh.g_n, (unsigned) grid_for((int) Vh_, 16), 1u), 128, 0, st>>>(
+                        w.conv, w.decay, w.beta, l.ssm_a, l.ssm_dt, gs.s, w.o_all, (int) sh.g_n, (int) Vh_, T,
+                        save_vw ? vw.s : nullptr, 0);
+                } else {
+                    gdp_step_reg_batch_kernel<false><<<dim3((unsigned) sh.g_n, (unsigned) grid_for((int) Vh_, 16), 1u), 128, 0, st>>>(
+                        w.conv, w.decay, w.beta, l.ssm_a, l.ssm_dt, gs.s, w.o_all, (int) sh.g_n, (int) Vh_, T,
+                        save_vw ? vw.s : nullptr, 0);
+                }
 #else
                 const unsigned gy = (Vh_ == 64) ? (T >= 32 ? 8u : 4u) : 1u;
 #if defined(MAYA_USE_SYCL)
@@ -40447,7 +40578,7 @@ class cuda_backend final : public backend {
                 async_issued = true;
             }
             if (promote_dma && l.ram_pinned && d.stage_banks > 0 && d.stage_up_d[0] && d.stage_dn_d[0] &&
-                bcap <= DevCtx::kStageBatch) {
+                bcap <= DevCtx::stage_batch()) {
                 if (d.copy_stream) { NCCK(cudaStreamSynchronize(d.copy_stream)); }
                 if (d.copy_d2h_stream) { NCCK(cudaStreamSynchronize(d.copy_d2h_stream)); }
                 for (size_t b0 = 0; b0 < batch.size(); b0 += (size_t) bcap) {
