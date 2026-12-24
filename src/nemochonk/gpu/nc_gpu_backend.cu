@@ -755,13 +755,22 @@ __global__ void gemm_q8_0_packed_dp4a_kernel(const int4 * __restrict__ Wq, const
 }
 
 #if defined(MAYA_USE_HIP)
+template <bool FMA>
+__device__ __forceinline__ float nc_fma_opt(float a, float b, float c) {
+    if constexpr (FMA) {
+        return __fmaf_rn(a, b, c);
+    } else {
+        return c + a * b;
+    }
+}
+
 // Prompt reading on HIP GPUs without WMMA (RDNA 2), MAYA_NC_Q8_TILED=1: a packed Q8_0 matrix (Wq int8 [n_out][n_in],
 // Wd half [n_out][n_in / 32]) times activations quantized per 32 values (quant_x_q8_kernel's layout) in tiles of
 // 128 rows x 16 * TPT tokens, so a weight tile is read once per 64 or 128 tokens instead of once per 8. The int8
 // products and per-block scales are those of gemm_q8_0_packed_dp4a_kernel. 256 threads, each keeps 8 rows x TPT
 // tokens; the K loop goes one 32-value block at a time through ping-pong LDS buffers with XOR swizzles against bank
 // conflicts. TPT = 8 (8 x 8 per thread) is about 30% faster from a few hundred tokens on, TPT = 4 for short batches.
-template <bool RELU2, int TPT>
+template <bool RELU2, int TPT, bool FMA = false>
 __global__ __launch_bounds__(256) void gemm_q8_0_packed_tiled_kernel(
         const int4 * __restrict__ Wq, const __half * __restrict__ Wd, const int8_t * __restrict__ xq,
         const float * __restrict__ xd, int T, float * __restrict__ y, int y_stride, int n_out, int n_in) {
@@ -872,7 +881,9 @@ __global__ __launch_bounds__(256) void gemm_q8_0_packed_tiled_kernel(
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             #pragma unroll
-            for (int j = 0; j < TPT; ++j) { acc[i][j] += (wdv[i] * xdv[j]) * (float) sacc[i][j]; }
+            for (int j = 0; j < TPT; ++j) {
+                acc[i][j] = nc_fma_opt<FMA>(wdv[i] * xdv[j], (float) sacc[i][j], acc[i][j]);
+            }
         }
         if (blk + 1 < nb) {
             const int nxt = cur ^ 1;
@@ -7107,6 +7118,7 @@ static constexpr int    kGdpWyTcStateThreads = 256;
 
 // Stage 1 (FP32, chunk-parallel, grid = (ceil(T/16), G), block = 256):
 // Computes Khat, Qhat, Wq, Wk = TI*diag(beta*eG)*Khat, Uv = TI*diag(beta)*V, eG, dC for each (chunk, head).
+template <bool FMA = false>
 __global__ void gdp_wy_mat_fp32_kernel(const float * __restrict__ conv, const float * __restrict__ decay_log,
                                        const float * __restrict__ beta_log, const float * __restrict__ ssm_a,
                                        const float * __restrict__ dt_bias, float * __restrict__ wy_base,
@@ -7262,10 +7274,17 @@ __global__ void gdp_wy_mat_fp32_kernel(const float * __restrict__ conv, const fl
             const float b0 = sm_slab[(tx +  0) * 33 + k];
             const float b1 = sm_slab[(tx + 16) * 33 + k];
             const float b2 = sm_slab[(tx + 32) * 33 + k];
-            acc[0][0] += a0 * b0; acc[0][1] += a0 * b1; acc[0][2] += a0 * b2;
-            acc[1][0] += a1 * b0; acc[1][1] += a1 * b1; acc[1][2] += a1 * b2;
-            acc[2][0] += a2 * b0; acc[2][1] += a2 * b1; acc[2][2] += a2 * b2;
-            acc[3][0] += a3 * b0; acc[3][1] += a3 * b1; acc[3][2] += a3 * b2;
+            if constexpr (FMA) {
+                acc[0][0] = __fmaf_rn(a0, b0, acc[0][0]); acc[0][1] = __fmaf_rn(a0, b1, acc[0][1]); acc[0][2] = __fmaf_rn(a0, b2, acc[0][2]);
+                acc[1][0] = __fmaf_rn(a1, b0, acc[1][0]); acc[1][1] = __fmaf_rn(a1, b1, acc[1][1]); acc[1][2] = __fmaf_rn(a1, b2, acc[1][2]);
+                acc[2][0] = __fmaf_rn(a2, b0, acc[2][0]); acc[2][1] = __fmaf_rn(a2, b1, acc[2][1]); acc[2][2] = __fmaf_rn(a2, b2, acc[2][2]);
+                acc[3][0] = __fmaf_rn(a3, b0, acc[3][0]); acc[3][1] = __fmaf_rn(a3, b1, acc[3][1]); acc[3][2] = __fmaf_rn(a3, b2, acc[3][2]);
+            } else {
+                acc[0][0] += a0 * b0; acc[0][1] += a0 * b1; acc[0][2] += a0 * b2;
+                acc[1][0] += a1 * b0; acc[1][1] += a1 * b1; acc[1][2] += a1 * b2;
+                acc[2][0] += a2 * b0; acc[2][1] += a2 * b1; acc[2][2] += a2 * b2;
+                acc[3][0] += a3 * b0; acc[3][1] += a3 * b1; acc[3][2] += a3 * b2;
+            }
         }
         __syncthreads();
     }
@@ -7383,9 +7402,15 @@ __global__ void gdp_wy_mat_fp32_kernel(const float * __restrict__ conv, const fl
             const float t2v = sm_TI[(ty + 32) * 49 + s];
             const float b0  = sm_B[s * 33 + tx];
             const float b1  = sm_B[s * 33 + tx + 16];
-            w00 += t0v * b0; w01 += t0v * b1;
-            w10 += t1v * b0; w11 += t1v * b1;
-            w20 += t2v * b0; w21 += t2v * b1;
+            if constexpr (FMA) {
+                w00 = __fmaf_rn(t0v, b0, w00); w01 = __fmaf_rn(t0v, b1, w01);
+                w10 = __fmaf_rn(t1v, b0, w10); w11 = __fmaf_rn(t1v, b1, w11);
+                w20 = __fmaf_rn(t2v, b0, w20); w21 = __fmaf_rn(t2v, b1, w21);
+            } else {
+                w00 += t0v * b0; w01 += t0v * b1;
+                w10 += t1v * b0; w11 += t1v * b1;
+                w20 += t2v * b0; w21 += t2v * b1;
+            }
         }
         Wk_g[(size_t) (ty +  0) * 128 + j0 + tx]      = w00;
         Wk_g[(size_t) (ty +  0) * 128 + j0 + tx + 16] = w01;
@@ -7436,9 +7461,15 @@ __global__ void gdp_wy_mat_fp32_kernel(const float * __restrict__ conv, const fl
             const float t2v = sm_TI[(ty + 32) * 49 + s];
             const float b0  = sm_B[s * 33 + tx];
             const float b1  = sm_B[s * 33 + tx + 16];
-            u00 += t0v * b0; u01 += t0v * b1;
-            u10 += t1v * b0; u11 += t1v * b1;
-            u20 += t2v * b0; u21 += t2v * b1;
+            if constexpr (FMA) {
+                u00 = __fmaf_rn(t0v, b0, u00); u01 = __fmaf_rn(t0v, b1, u01);
+                u10 = __fmaf_rn(t1v, b0, u10); u11 = __fmaf_rn(t1v, b1, u11);
+                u20 = __fmaf_rn(t2v, b0, u20); u21 = __fmaf_rn(t2v, b1, u21);
+            } else {
+                u00 += t0v * b0; u01 += t0v * b1;
+                u10 += t1v * b0; u11 += t1v * b1;
+                u20 += t2v * b0; u21 += t2v * b1;
+            }
         }
         const int gj0 = j0 + tx;
         const int gj1 = j0 + tx + 16;
@@ -7589,6 +7620,7 @@ __global__ void gdp_wy_state_fp32_kernel(const float * __restrict__ wy_base, flo
 // Stage 2 (FP32, TILE_V=32, K_SLAB=32 in 2a & 2c, 29.75 KiB SLM, grid = (G, ceil(Vh/32)), block = 256):
 // Halves global/L2 reads of Khat/Qhat/Wk/Wq vs TILE_V=16, halves chunk barriers (35->19) via sm_W aliasing,
 // raises Step 2c FMA:SLM ratio 1.5x, uses float4 S/Wq loads, and stays bit-for-bit identical to gdp_wy_state_fp32_kernel.
+template <bool FMA = false>
 __global__ void gdp_wy_state_fp32_t32_kernel(const float * __restrict__ wy_base, float * __restrict__ S,
                                              float * __restrict__ o_all, int G, int Vh, int T) {
     __shared__ float sm_S[32 * 129];  // 4128 floats (16512 B)
@@ -7662,10 +7694,17 @@ __global__ void gdp_wy_state_fp32_t32_kernel(const float * __restrict__ wy_base,
                 const float w1  = sm_B[(ty + 16) * 33 + k];
                 const float w2  = sm_B[(ty + 32) * 33 + k];
                 const float w3  = sm_B[(ty + 48) * 33 + k];
-                a00 += w0 * sv0; a01 += w0 * sv1;
-                a10 += w1 * sv0; a11 += w1 * sv1;
-                a20 += w2 * sv0; a21 += w2 * sv1;
-                a30 += w3 * sv0; a31 += w3 * sv1;
+                if constexpr (FMA) {
+                    a00 = __fmaf_rn(w0, sv0, a00); a01 = __fmaf_rn(w0, sv1, a01);
+                    a10 = __fmaf_rn(w1, sv0, a10); a11 = __fmaf_rn(w1, sv1, a11);
+                    a20 = __fmaf_rn(w2, sv0, a20); a21 = __fmaf_rn(w2, sv1, a21);
+                    a30 = __fmaf_rn(w3, sv0, a30); a31 = __fmaf_rn(w3, sv1, a31);
+                } else {
+                    a00 += w0 * sv0; a01 += w0 * sv1;
+                    a10 += w1 * sv0; a11 += w1 * sv1;
+                    a20 += w2 * sv0; a21 += w2 * sv1;
+                    a30 += w3 * sv0; a31 += w3 * sv1;
+                }
             }
             __syncthreads();
         }
@@ -7699,8 +7738,13 @@ __global__ void gdp_wy_state_fp32_t32_kernel(const float * __restrict__ wy_base,
             float wu0 = 0.0f, wu1 = 0.0f;
             for (int s = 0; s < lim; ++s) {
                 const float ws = wrow[s];
-                wu0 += ws * sm_U[s * 33 + tx];
-                wu1 += ws * sm_U[s * 33 + tx + 16];
+                if constexpr (FMA) {
+                    wu0 = __fmaf_rn(ws, sm_U[s * 33 + tx], wu0);
+                    wu1 = __fmaf_rn(ws, sm_U[s * 33 + tx + 16], wu1);
+                } else {
+                    wu0 += ws * sm_U[s * 33 + tx];
+                    wu1 += ws * sm_U[s * 33 + tx + 16];
+                }
             }
             const float eg = sm_eG[ty];
             if (gv0 < Vh) { o_all[(size_t) (t0 + ty) * dv + head * Vh + gv0] = eg * a30 + wu0; }
@@ -7737,13 +7781,25 @@ __global__ void gdp_wy_state_fp32_t32_kernel(const float * __restrict__ wy_base,
                 const float u1v = sm_U[s * 33 + ty + 16];
                 const float bk0 = sm_K[s * 33 + tx];
                 const float bk1 = sm_K[s * 33 + tx + 16];
-                u00 += u0v * bk0; u01 += u0v * bk1;
-                u10 += u1v * bk0; u11 += u1v * bk1;
+                if constexpr (FMA) {
+                    u00 = __fmaf_rn(u0v, bk0, u00); u01 = __fmaf_rn(u0v, bk1, u01);
+                    u10 = __fmaf_rn(u1v, bk0, u10); u11 = __fmaf_rn(u1v, bk1, u11);
+                } else {
+                    u00 += u0v * bk0; u01 += u0v * bk1;
+                    u10 += u1v * bk0; u11 += u1v * bk1;
+                }
             }
-            sm_S[ty * 129 + k0 + tx]             = sm_S[ty * 129 + k0 + tx]             * egl + u00;
-            sm_S[ty * 129 + k0 + tx + 16]        = sm_S[ty * 129 + k0 + tx + 16]        * egl + u01;
-            sm_S[(ty + 16) * 129 + k0 + tx]      = sm_S[(ty + 16) * 129 + k0 + tx]      * egl + u10;
-            sm_S[(ty + 16) * 129 + k0 + tx + 16] = sm_S[(ty + 16) * 129 + k0 + tx + 16] * egl + u11;
+            if constexpr (FMA) {
+                sm_S[ty * 129 + k0 + tx]             = __fmaf_rn(sm_S[ty * 129 + k0 + tx],             egl, u00);
+                sm_S[ty * 129 + k0 + tx + 16]        = __fmaf_rn(sm_S[ty * 129 + k0 + tx + 16],        egl, u01);
+                sm_S[(ty + 16) * 129 + k0 + tx]      = __fmaf_rn(sm_S[(ty + 16) * 129 + k0 + tx],      egl, u10);
+                sm_S[(ty + 16) * 129 + k0 + tx + 16] = __fmaf_rn(sm_S[(ty + 16) * 129 + k0 + tx + 16], egl, u11);
+            } else {
+                sm_S[ty * 129 + k0 + tx]             = sm_S[ty * 129 + k0 + tx]             * egl + u00;
+                sm_S[ty * 129 + k0 + tx + 16]        = sm_S[ty * 129 + k0 + tx + 16]        * egl + u01;
+                sm_S[(ty + 16) * 129 + k0 + tx]      = sm_S[(ty + 16) * 129 + k0 + tx]      * egl + u10;
+                sm_S[(ty + 16) * 129 + k0 + tx + 16] = sm_S[(ty + 16) * 129 + k0 + tx + 16] * egl + u11;
+            }
             __syncthreads();
         }
     }
@@ -15457,7 +15513,7 @@ __global__ __launch_bounds__(256) void moe_mxfp4_grouped_tiled_kernel(
 // MAYA_NC_MOE_T8=1: moe_mxfp4_grouped_tiled_kernel with 8 rows x 8 pairs per thread in 256-row x 64-pair tiles
 // (one weight row per loader thread), half the LDS reads per dp4a. Same tiles, products, block scales, summation
 // order and epilogues, so the same results bit for bit. n_out % 256 == 0.
-template <bool DOWN, bool OUT_Q8 = false>
+template <bool DOWN, bool OUT_Q8 = false, bool FMA = false>
 __global__ __launch_bounds__(256) void moe_mxfp4_grouped_tiled8_kernel(
         const uint8_t * __restrict__ W, const uint8_t * const * __restrict__ table, uint64_t expert_stride,
         int n_in, int n_out, int k, const int32_t * __restrict__ uniq_eids, const int32_t * __restrict__ exp_off,
@@ -15608,7 +15664,9 @@ __global__ __launch_bounds__(256) void moe_mxfp4_grouped_tiled8_kernel(
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             #pragma unroll
-            for (int j = 0; j < 8; ++j) { acc[i][j] += (wdv[i] * xdv[j]) * (float) sacc[i][j]; }
+            for (int j = 0; j < 8; ++j) {
+                acc[i][j] = nc_fma_opt<FMA>(wdv[i] * xdv[j], (float) sacc[i][j], acc[i][j]);
+            }
         }
         if (blk + 1 < nb) {
             const int nxt = cur ^ 1;
@@ -30158,19 +30216,32 @@ class cuda_backend final : public backend {
             }
             const int8_t * xq8 = reinterpret_cast<const int8_t *>(ws.xq);
             const unsigned gx = (unsigned) ((n_out + 127) / 128);
+            static const bool pf_fma = (env_flag("MAYA_NC_PREFILL_FMA") == 1);
             if (T > 64) {
                 const dim3 grid(gx, (unsigned) ((T + 127) / 128), 1u);
-                if (relu2) {
-                    gemm_q8_0_packed_tiled_kernel<true, 8><<<grid, 256, 0, st>>>(w.q8_q, w.q8_d, xq8, ws.xd, T, y, y_stride, n_out, n_in);
+                if (pf_fma) {
+                    if (relu2) {
+                        gemm_q8_0_packed_tiled_kernel<true, 8, true><<<grid, 256, 0, st>>>(w.q8_q, w.q8_d, xq8, ws.xd, T, y, y_stride, n_out, n_in);
+                    } else {
+                        gemm_q8_0_packed_tiled_kernel<false, 8, true><<<grid, 256, 0, st>>>(w.q8_q, w.q8_d, xq8, ws.xd, T, y, y_stride, n_out, n_in);
+                    }
+                } else if (relu2) {
+                    gemm_q8_0_packed_tiled_kernel<true, 8, false><<<grid, 256, 0, st>>>(w.q8_q, w.q8_d, xq8, ws.xd, T, y, y_stride, n_out, n_in);
                 } else {
-                    gemm_q8_0_packed_tiled_kernel<false, 8><<<grid, 256, 0, st>>>(w.q8_q, w.q8_d, xq8, ws.xd, T, y, y_stride, n_out, n_in);
+                    gemm_q8_0_packed_tiled_kernel<false, 8, false><<<grid, 256, 0, st>>>(w.q8_q, w.q8_d, xq8, ws.xd, T, y, y_stride, n_out, n_in);
                 }
             } else {
                 const dim3 grid(gx, (unsigned) ((T + 63) / 64), 1u);
-                if (relu2) {
-                    gemm_q8_0_packed_tiled_kernel<true, 4><<<grid, 256, 0, st>>>(w.q8_q, w.q8_d, xq8, ws.xd, T, y, y_stride, n_out, n_in);
+                if (pf_fma) {
+                    if (relu2) {
+                        gemm_q8_0_packed_tiled_kernel<true, 4, true><<<grid, 256, 0, st>>>(w.q8_q, w.q8_d, xq8, ws.xd, T, y, y_stride, n_out, n_in);
+                    } else {
+                        gemm_q8_0_packed_tiled_kernel<false, 4, true><<<grid, 256, 0, st>>>(w.q8_q, w.q8_d, xq8, ws.xd, T, y, y_stride, n_out, n_in);
+                    }
+                } else if (relu2) {
+                    gemm_q8_0_packed_tiled_kernel<true, 4, false><<<grid, 256, 0, st>>>(w.q8_q, w.q8_d, xq8, ws.xd, T, y, y_stride, n_out, n_in);
                 } else {
-                    gemm_q8_0_packed_tiled_kernel<false, 4><<<grid, 256, 0, st>>>(w.q8_q, w.q8_d, xq8, ws.xd, T, y, y_stride, n_out, n_in);
+                    gemm_q8_0_packed_tiled_kernel<false, 4, false><<<grid, 256, 0, st>>>(w.q8_q, w.q8_d, xq8, ws.xd, T, y, y_stride, n_out, n_in);
                 }
             }
             NCCK(cudaGetLastError());
@@ -31056,8 +31127,17 @@ class cuda_backend final : public backend {
                     } else
 #endif
                     {
-                        gdp_wy_mat_fp32_kernel<<<dim3((unsigned) nch, (unsigned) G_, 1u), 256, 0, st>>>(
-                            conv_w, decay_w, beta_w, l.ssm_a, l.ssm_dt, w.gdp_wy, (int) G_, (int) Vh_, Tw);
+#if defined(MAYA_USE_HIP)
+                        static const bool pf_fma = (env_flag("MAYA_NC_PREFILL_FMA") == 1);
+                        if (pf_fma) {
+                            gdp_wy_mat_fp32_kernel<true><<<dim3((unsigned) nch, (unsigned) G_, 1u), 256, 0, st>>>(
+                                conv_w, decay_w, beta_w, l.ssm_a, l.ssm_dt, w.gdp_wy, (int) G_, (int) Vh_, Tw);
+                        } else
+#endif
+                        {
+                            gdp_wy_mat_fp32_kernel<false><<<dim3((unsigned) nch, (unsigned) G_, 1u), 256, 0, st>>>(
+                                conv_w, decay_w, beta_w, l.ssm_a, l.ssm_dt, w.gdp_wy, (int) G_, (int) Vh_, Tw);
+                        }
                         NCCK(cudaGetLastError());
 #if !defined(MAYA_USE_SYCL)
 #if !defined(MAYA_USE_HIP)
@@ -31072,8 +31152,16 @@ class cuda_backend final : public backend {
                         } else
 #endif
                         if (dev_t32 && Vh_ == 64) {
-                            gdp_wy_state_fp32_t32_kernel<<<dim3((unsigned) G_, (unsigned) grid_for((int) Vh_, 32), 1u), 256, 0, st>>>(
-                                w.gdp_wy, gs.s, o_w, (int) G_, (int) Vh_, Tw);
+#if defined(MAYA_USE_HIP)
+                            if (pf_fma) {
+                                gdp_wy_state_fp32_t32_kernel<true><<<dim3((unsigned) G_, (unsigned) grid_for((int) Vh_, 32), 1u), 256, 0, st>>>(
+                                    w.gdp_wy, gs.s, o_w, (int) G_, (int) Vh_, Tw);
+                            } else
+#endif
+                            {
+                                gdp_wy_state_fp32_t32_kernel<false><<<dim3((unsigned) G_, (unsigned) grid_for((int) Vh_, 32), 1u), 256, 0, st>>>(
+                                    w.gdp_wy, gs.s, o_w, (int) G_, (int) Vh_, Tw);
+                            }
                         } else {
                             gdp_wy_state_fp32_kernel<<<dim3((unsigned) G_, (unsigned) grid_for((int) Vh_, 16), 1u), 256, 0, st>>>(
                                 w.gdp_wy, gs.s, o_w, (int) G_, (int) Vh_, Tw);
@@ -33355,12 +33443,21 @@ class cuda_backend final : public backend {
 #endif
                     if (moe_tiled && moe_q8_epi) {
 #if defined(MAYA_USE_HIP)
+                        static const bool pf_fma = (env_flag("MAYA_NC_PREFILL_FMA") == 1);
                         if (nc_moe_t8_on() && (Fx_ % 256) == 0) {
-                            moe_mxfp4_grouped_tiled8_kernel<false, true><<<dim3((unsigned) (Fx_ / 256), nc_moe_tiled_grid_y(g_tot, n_gpu_u), 1u), 256, 0, st>>>(
-                                l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, (int) k_,
-                                w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, nullptr,
-                                reinterpret_cast<const int8_t *>(w.lat_xq), w.lat_xd, nullptr,
-                                reinterpret_cast<int8_t *>(w.xq), w.xd);
+                            if (pf_fma) {
+                                moe_mxfp4_grouped_tiled8_kernel<false, true, true><<<dim3((unsigned) (Fx_ / 256), nc_moe_tiled_grid_y(g_tot, n_gpu_u), 1u), 256, 0, st>>>(
+                                    l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, (int) k_,
+                                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, nullptr,
+                                    reinterpret_cast<const int8_t *>(w.lat_xq), w.lat_xd, nullptr,
+                                    reinterpret_cast<int8_t *>(w.xq), w.xd);
+                            } else {
+                                moe_mxfp4_grouped_tiled8_kernel<false, true, false><<<dim3((unsigned) (Fx_ / 256), nc_moe_tiled_grid_y(g_tot, n_gpu_u), 1u), 256, 0, st>>>(
+                                    l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, (int) k_,
+                                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, nullptr,
+                                    reinterpret_cast<const int8_t *>(w.lat_xq), w.lat_xd, nullptr,
+                                    reinterpret_cast<int8_t *>(w.xq), w.xd);
+                            }
                         } else {
                             moe_mxfp4_grouped_tiled_kernel<false, true><<<dim3((unsigned) ((Fx_ + 127) / 128), nc_moe_tiled_grid_y(g_tot, n_gpu_u), 1u), 256, 0, st>>>(
                                 l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, (int) k_,
@@ -33406,11 +33503,19 @@ class cuda_backend final : public backend {
                     NCCK(cudaGetLastError());
                     if (moe_tiled) {
 #if defined(MAYA_USE_HIP)
+                        static const bool pf_fma = (env_flag("MAYA_NC_PREFILL_FMA") == 1);
                         if (nc_moe_t8_on() && (L_ % 256) == 0) {
-                            moe_mxfp4_grouped_tiled8_kernel<true><<<dim3((unsigned) (L_ / 256), nc_moe_tiled_grid_y(g_tot, n_gpu_u), 1u), 256, 0, st>>>(
-                                l.ffn_down_exps.d, l.dn_table_d, l.ffn_down_exps.expert_stride, (int) Fx_, (int) L_, (int) k_,
-                                w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.router_wts,
-                                reinterpret_cast<const int8_t *>(w.xq), w.xd, w.buf_a);
+                            if (pf_fma) {
+                                moe_mxfp4_grouped_tiled8_kernel<true, false, true><<<dim3((unsigned) (L_ / 256), nc_moe_tiled_grid_y(g_tot, n_gpu_u), 1u), 256, 0, st>>>(
+                                    l.ffn_down_exps.d, l.dn_table_d, l.ffn_down_exps.expert_stride, (int) Fx_, (int) L_, (int) k_,
+                                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.router_wts,
+                                    reinterpret_cast<const int8_t *>(w.xq), w.xd, w.buf_a);
+                            } else {
+                                moe_mxfp4_grouped_tiled8_kernel<true, false, false><<<dim3((unsigned) (L_ / 256), nc_moe_tiled_grid_y(g_tot, n_gpu_u), 1u), 256, 0, st>>>(
+                                    l.ffn_down_exps.d, l.dn_table_d, l.ffn_down_exps.expert_stride, (int) Fx_, (int) L_, (int) k_,
+                                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.router_wts,
+                                    reinterpret_cast<const int8_t *>(w.xq), w.xd, w.buf_a);
+                            }
                         } else {
                             moe_mxfp4_grouped_tiled_kernel<true><<<dim3((unsigned) ((L_ + 127) / 128), nc_moe_tiled_grid_y(g_tot, n_gpu_u), 1u), 256, 0, st>>>(
                                 l.ffn_down_exps.d, l.dn_table_d, l.ffn_down_exps.expert_stride, (int) Fx_, (int) L_, (int) k_,
@@ -33510,12 +33615,21 @@ class cuda_backend final : public backend {
                     // (16 rows per block); MXFP4 only, see can_stage_wmma.
                     const int n_batch_p = moe_stage_off_[(size_t) (b + bc)] - base_p;
                     const bool stage_tiled = nc_moe_tiled_on() && (L_ % 32) == 0 && (Fx_ % 32) == 0;
+                    static const bool pf_fma = (env_flag("MAYA_NC_PREFILL_FMA") == 1);
                     if (stage_tiled && moe_q8_epi && nc_moe_t8_on() && (Fx_ % 256) == 0) {
-                        moe_mxfp4_grouped_tiled8_kernel<false, true><<<dim3((unsigned) (Fx_ / 256), nc_moe_tiled_grid_y(n_batch_p, bc), 1u), 256, 0, st>>>(
-                            d.stage_up_d[bank], nullptr, l.up_stride, (int) L_, (int) Fx_, (int) k_,
-                            d.stage_meta_d[bank], d.stage_meta_d[bank] + kOffPos, w.moe_sorted_pairs + g_tot + base_p,
-                            d.stage_meta_d[bank] + kNuniqPos, nullptr, reinterpret_cast<const int8_t *>(w.lat_xq),
-                            w.lat_xd, nullptr, reinterpret_cast<int8_t *>(w.xq), w.xd);
+                        if (pf_fma) {
+                            moe_mxfp4_grouped_tiled8_kernel<false, true, true><<<dim3((unsigned) (Fx_ / 256), nc_moe_tiled_grid_y(n_batch_p, bc), 1u), 256, 0, st>>>(
+                                d.stage_up_d[bank], nullptr, l.up_stride, (int) L_, (int) Fx_, (int) k_,
+                                d.stage_meta_d[bank], d.stage_meta_d[bank] + kOffPos, w.moe_sorted_pairs + g_tot + base_p,
+                                d.stage_meta_d[bank] + kNuniqPos, nullptr, reinterpret_cast<const int8_t *>(w.lat_xq),
+                                w.lat_xd, nullptr, reinterpret_cast<int8_t *>(w.xq), w.xd);
+                        } else {
+                            moe_mxfp4_grouped_tiled8_kernel<false, true, false><<<dim3((unsigned) (Fx_ / 256), nc_moe_tiled_grid_y(n_batch_p, bc), 1u), 256, 0, st>>>(
+                                d.stage_up_d[bank], nullptr, l.up_stride, (int) L_, (int) Fx_, (int) k_,
+                                d.stage_meta_d[bank], d.stage_meta_d[bank] + kOffPos, w.moe_sorted_pairs + g_tot + base_p,
+                                d.stage_meta_d[bank] + kNuniqPos, nullptr, reinterpret_cast<const int8_t *>(w.lat_xq),
+                                w.lat_xd, nullptr, reinterpret_cast<int8_t *>(w.xq), w.xd);
+                        }
                     } else if (stage_tiled && moe_q8_epi) {
                         moe_mxfp4_grouped_tiled_kernel<false, true><<<dim3((unsigned) ((Fx_ + 127) / 128), nc_moe_tiled_grid_y(n_batch_p, bc), 1u), 256, 0, st>>>(
                             d.stage_up_d[bank], nullptr, l.up_stride, (int) L_, (int) Fx_, (int) k_,
@@ -33547,11 +33661,19 @@ class cuda_backend final : public backend {
                         NCCK(cudaGetLastError());
                     }
                     if (stage_tiled) {
-                        moe_mxfp4_grouped_tiled_kernel<true><<<dim3((unsigned) ((L_ + 127) / 128), nc_moe_tiled_grid_y(n_batch_p, bc), 1u), 256, 0, st>>>(
-                            d.stage_dn_d[bank], nullptr, l.dn_stride, (int) Fx_, (int) L_, (int) k_,
-                            d.stage_meta_d[bank], d.stage_meta_d[bank] + kOffPos, w.moe_sorted_pairs + g_tot + base_p,
-                            d.stage_meta_d[bank] + kNuniqPos, w.router_wts, reinterpret_cast<const int8_t *>(w.xq), w.xd,
-                            w.buf_a);
+                        if (pf_fma && nc_moe_t8_on() && (L_ % 256) == 0) {
+                            moe_mxfp4_grouped_tiled8_kernel<true, false, true><<<dim3((unsigned) (L_ / 256), nc_moe_tiled_grid_y(n_batch_p, bc), 1u), 256, 0, st>>>(
+                                d.stage_dn_d[bank], nullptr, l.dn_stride, (int) Fx_, (int) L_, (int) k_,
+                                d.stage_meta_d[bank], d.stage_meta_d[bank] + kOffPos, w.moe_sorted_pairs + g_tot + base_p,
+                                d.stage_meta_d[bank] + kNuniqPos, w.router_wts, reinterpret_cast<const int8_t *>(w.xq), w.xd,
+                                w.buf_a);
+                        } else {
+                            moe_mxfp4_grouped_tiled_kernel<true><<<dim3((unsigned) ((L_ + 127) / 128), nc_moe_tiled_grid_y(n_batch_p, bc), 1u), 256, 0, st>>>(
+                                d.stage_dn_d[bank], nullptr, l.dn_stride, (int) Fx_, (int) L_, (int) k_,
+                                d.stage_meta_d[bank], d.stage_meta_d[bank] + kOffPos, w.moe_sorted_pairs + g_tot + base_p,
+                                d.stage_meta_d[bank] + kNuniqPos, w.router_wts, reinterpret_cast<const int8_t *>(w.xq), w.xd,
+                                w.buf_a);
+                        }
                     } else {
                         moe_down_slot_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) L_, 16), (unsigned) bc, 1u), 256, 0, st>>>(
                             d.stage_dn_d[bank], nullptr, l.dn_stride, (int) Fx_, (int) L_,
