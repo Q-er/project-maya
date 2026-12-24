@@ -10,37 +10,50 @@ streaming, `--reserve-gb 0.25`. On other GPUs they are untested.
 ## The full set
 
 ```sh
-export MAYA_NC_DP4A_STAGE=1 MAYA_NC_PIN_RAM=1 MAYA_NC_BATCH_MAX=4096 \
+export MAYA_NC_DP4A_STAGE=1 MAYA_NC_PIN_RAM=1 MAYA_NC_PIN_DIRECT=1 MAYA_NC_BATCH_MAX=4096 \
        MAYA_NC_Q8_TILED=1 MAYA_NC_MOE_TILED=1 MAYA_NC_MOE_T8=1 MAYA_NC_MOE_Q8_EPI=1 \
        MAYA_NC_F32_TILED=1 MAYA_NC_F32_T128=1 \
        MAYA_NC_IDX_TILED=1 MAYA_NC_IDX_T128=1 MAYA_NC_IDX_DYN=1 MAYA_NC_ATTN_DPP=1 \
-       MAYA_NC_KV_PROMPT_COPY=1 MAYA_NC_WS_POOLED=1 MAYA_NC_VISION_SCRATCH=1 \
+       MAYA_NC_KV_PROMPT_COPY=1 MAYA_NC_WS_POOLED=1 MAYA_NC_SLIM_WS=1 MAYA_NC_VISION_SCRATCH=1 \
        MAYA_NC_EXP_PROMOTE=1 MAYA_NC_PROMOTE_DMA=1 MAYA_NC_PROMOTE_ASYNC=1 \
        MAYA_NC_PCIE_KEEPALIVE=1 MAYA_NC_ROUTER_PAIR=1 MAYA_NC_SHEXP_UP_PAIR=1 \
-       MAYA_NC_STEERED_GRAPH=1 MAYA_NC_MTP_VOCAB=16384
+       MAYA_NC_STEERED_GRAPH=1 MAYA_NC_MTP_VOCAB=16384 \
+       MAYA_NC_MOE_T1_FAST=1 MAYA_NC_PREFILL_FMA=1 MAYA_NC_Q8_FAST_TILE=1 \
+       MAYA_NC_PREFILL_FAST=1 MAYA_NC_DECODE_FMA=1 MAYA_NC_STAGE_BATCH16=1
 ```
 
-On this card, also set the stock `MAYA_NC_KV_VRAM_CTX` to the context length (see
-"The KV cache: streamed or all in VRAM"). `MAYA_NC_PIN_RAM=1` registers the ~36 GB RAM expert arena with the GPU,
-which adds up to 100 s to the load. With session parking, also set `MAYA_NC_PIN_STABLE=1`
+On this card, pass `--kv q8 --cpu-threads 6 --spec-min-p 0.35` and set the stock
+`MAYA_NC_KV_VRAM_CTX` to the context length (131072). Q8_0 KV frees 708 MiB of VRAM
+(+205 expert slots) while matching FP16 KV on both quality (TF-KL 0.0030 vs FP32 ref)
+and prompt speed via the dedicated Q8 DPP attention and tiled indexer kernels.
+`MAYA_NC_SLIM_WS=1` reclaims another ~390 MiB of unused non-WMMA workspace (+110
+expert slots, 2545 VRAM experts total at batch 4096). `MAYA_NC_PIN_DIRECT=1` DMAs
+staged experts directly from the pinned RAM arena instead of copying them through a
+host bounce buffer (+12-21% on long prompts). With 2-MiB static hugepages pre-allocated
+(`sysctl -w vm.nr_hugepages=20000`), `MAYA_NC_ARENA_HUGEPAGES=1` cuts load time by
+~26% and speeds up CPU-MoE decode by 2-7%. `MAYA_NC_PIN_RAM=1` registers the ~39 GB
+RAM expert arena with the GPU. With session parking, also set `MAYA_NC_PIN_STABLE=1`
 (and leave `MAYA_NC_SLOT_LOCK` off) so the kernel does not evict GPU queues when RAM fills
-(see "GPU queue evictions under memory pressure"). `MAYA_NC_BATCH_MAX=8192` gives prompts about 5% more speed, but
-it costs ~470 VRAM experts and 3-10% decode speed, so 4096 is the better default.
+(see "GPU queue evictions under memory pressure"). `MAYA_NC_BATCH_MAX=8192` still trades
+~343 VRAM experts for slightly faster long prompts, so 4096 remains the better default.
 
 ## Results
 
-| | stock v1.2.33 | all switches |
-|---|---|---|
-| 16K-token prompt (CLI) | 56.0 s (292 tok/s) | 9.2-9.3 s (~1770 tok/s) |
-| 48K-token prompt (CLI) | | 28.0 s |
-| 98K-token prompt (CLI) | | 59.9 s |
-| 80K-token cold prompt (serve) | | 46.9 s (1706 tok/s) |
-| decode after the 16K prompt (CLI, greedy) | | ~51 tok/s |
-| decode after a 64-token prompt (CLI, greedy) | | ~53 tok/s |
+| | stock v1.2.33 | all switches (f16 KV) | all switches (`--kv q8`, 6T, + 2026-12-24 opts) |
+|---|---|---|---|
+| VRAM expert slots (131K ctx, +MTP) | | 2230 | 2545 (+315 slots) |
+| 16K-token prompt (serve, `EXP_PROMOTE=0`) | 56.0 s (292 tok/s) | 9.2-9.3 s (~1770 tok/s) | 8.49 s (1929 tok/s) |
+| 16K-token prompt (serve, `EXP_PROMOTE=1`) | | ~9.5 s (~1714 tok/s) | 9.31-9.38 s (1747-1760 tok/s) |
+| 48K-token prompt (serve) | | 29.2 s (1682 tok/s) | 27.15-28.05 s (1752-1810 tok/s) |
+| 3K code prompt (serve) | | 1645 tok/s | 1711-1718 tok/s |
+| decode 48K ctx (serve, greedy MTP+lookup) | | 89.1 tok/s | 93.4-95.7 tok/s |
+| decode 3K C++ (serve, greedy MTP+lookup) | | 67-70 tok/s | 74.1-81.8 tok/s (w/ hugepages) |
+| decode 3K Python (serve, greedy MTP+lookup) | | 62-65 tok/s | 69.0-72.5 tok/s (w/ hugepages) |
+| decode 16K ctx (serve, greedy MTP+lookup) | | 65.8 tok/s | 70.8-71.2 tok/s |
 
 Teacher-forced logits against the FP32 CPU reference (`--backend cpu --kv f32`,
-German prose, 512 scored tokens) with every switch on: KL 0.0026, top-1 97.9%,
-ppl 6.19 against 6.15 for the reference. Stock scores 0.0027 / 98.4% / 6.19.
+German prose, 512 scored tokens) with every switch on (`--kv q8`): KL 0.0030, top-1
+97.3%, ppl 6.14 against 6.15 for the reference. Stock scores 0.0027 / 98.4% / 6.19.
 Run-to-run differences in the CPU/GPU expert split alone are ~0.002 KL.
 
 ## Switches
@@ -72,6 +85,18 @@ Run-to-run differences in the CPU/GPU expert split alone are ~0.002 KL.
 | `MAYA_NC_STEERED_GRAPH` | A steered decode or verify step (`set_steer`: a direction projected out of every layer) runs through the CPU-MoE layer graphs instead of ungraphed. The two projections per layer sit where `run_layer` has them. Graph keys carry the flag, and `set_steer` / `clear_steer` drop the graphs. Steered steps: 1 row 23.3 -> 22.4 ms, 2 rows 32.5 -> 30.6 ms; agent-like bench (below) 49.97 -> 51.27 tok/s. | steering on | greedy logprobs within run-to-run noise |
 | `MAYA_NC_MTP_VOCAB=N` | The MTP draft head scores token ids below N plus the ids the inputs have held, instead of all 262144 rows of the shared Q8_0 LM head. Those ids are gathered into a VRAM cache of `MAYA_NC_MTP_VOCAB_CACHE` rows (default 16384, ~51 MiB), oldest first out, and filled at the next draft. A fused GEMV + online softmax computes the head; a tree reduction replaces the one-thread final pass (66 us). Draft head 1.67 ms -> ~0.15 ms per MTP step. Four 300-token runs each: drafting time 1878 -> 865 ms (code and Chinese prose), decode sum -5.3%; German/English prose, 48K context and code -3.5 to -6.8%, sum -4.9%. MTP drafts kept 83-85% with N = 8192, 16384 or 32768 (84-87% without). A sampled draft (temperature above 0) gets the subset's logits and -1e30 elsewhere, so it draws from the subset; the verify accepts with min(1, p / q) for that q, so the output distribution stays exact. Temperature 1.0, min_p 0.005, 16 seeds x 2 prompts x 64 tokens: drafting time 5712 -> 2802 ms, decode -7.3%, MTP drafts kept 64.0 vs 65.7%, mean logprob of the sampled tokens equal within the standard error. A value at or above the vocabulary size keeps the whole head (fused kernel only). | MTP drafting, Q8_0 head in VRAM, one GPU | drafts only; the verify reads the full head, outputs within run-to-run noise |
 | `MAYA_NC_PCIE_KEEPALIVE` | Each decode or verify step starts one wave on a side stream that reads a host-mapped word every ~4 us, which removes the extra launch wait described below. The step parks the wave when it returns, because `hipFree`, `hipHostFree` and device syncs wait for every stream. Decode 3-5% faster: 800 tokens 15.55 -> 15.0 s, 400 tokens after 16K 8.16 -> 7.81 s, serve with MTP 47.6 -> 49.6 tok/s. | single GPU | identical (the wave writes nothing) |
+| `MAYA_NC_MOE_T1_FAST` | Dedicated `M == 1` (`__launch_bounds__(256)`) MXFP4 decode kernels (`shexp_up_moe_up_pair_t1`, `moe_up_mxfp4_t1`, `moe_down_slot_mxfp4_t1`), cutting VGPRs from 119-120 down to 34-67 (0 spills). Plain decode +1.4%. | | bit-identical |
+| `MAYA_NC_PREFILL_FMA` | Explicit `__fmaf_rn` (working around global `-ffp-contract=off`) in Q8 tiled GEMM, MoE tiled8, and GDP WY mat/state kernels, plus tiled8 dispatch for staged MoE DOWN. 16K prompt +3.4%, 48K +4.8%. | `Q8_TILED`, `MOE_T8` | KL 0.0031 vs FP32 ref |
+| `MAYA_NC_Q8_FAST_TILE` | Block-major coalesced Q8 activation quantizer (`quant_x_q8_bm_kernel`, 13 VGPRs) and zero-bank-conflict LDS indexing (`tr*4`/`64+tr*4`, `tc*4`/`64+tc*4`, `lhalf<<4`, `lk<<3`) in `gemm_q8_0_packed_tiled_kernel` (36.15 -> 41.94 TOPS standalone, 189 VGPRs) and `moe_mxfp4_grouped_tiled8_kernel`. 16K prompt +4.25% (-361 ms), 48K +1.85%. | `Q8_TILED` | KL 0.0027 vs FP32 ref |
+| `MAYA_NC_PREFILL_FAST` | Zero-bank-conflict FMA `128 x 64` tiles for staged MoE DOWN (107 VGPRs, doubles `grid.x` from 3 to 6 to fill 72 CUs at 2x occupancy), software-pipelined Q8 DPP attention with exact uniform `ps == 0.0f` skip (51 VGPRs), `sacc=0` init skip, and explicit FMA in `gdp_conv_batch_pf_kernel`. 16K prompt +4.93% (-447 ms), 48K +2.20%. | `MOE_TILED`, `ATTN_DPP` | KL 0.0034 vs FP32 ref |
+| `MAYA_NC_SLIM_WS` | On non-WMMA HIP MXFP4 models with `MOE_TILED=1` and `MOE_Q8_EPI=1`, prefill never writes to `w.exp_up` and never touches `w.x16`. Shrinks `w.exp_up` to `min(bm, 32)*k*Fx` and drops `w.x16` in both planner and allocator, freeing ~390 MiB at batch 4096 (+110 VRAM experts: 2435 -> 2545) and ~805 MiB at batch 8192 (+223 experts: 1979 -> 2202). Also updates the load-time staging probe to measure the active `OUT_Q8` fast-tile kernels. | `MOE_TILED`, `MOE_Q8_EPI` | placement only |
+| `MAYA_NC_DECODE_FMA` | Explicit `__fmaf_rn` in the decode `gdp_step_reg_batch_kernel`. | | KL 0.0030 vs FP32 ref |
+| `MAYA_NC_STAGE_BATCH16` | Stages 16 experts per batch across 4 ring banks instead of 8 x 8 (same 64-expert ring VRAM), doubling staged MoE DOWN workgroups to saturate 72 CUs and halving staging launches. Best combined with `MAYA_NC_PIN_DIRECT=1`. | `DP4A_STAGE` | identical |
+| `MAYA_NC_ARENA_HUGEPAGES` | Allocates the RAM expert arena with 2-MiB static hugetlb pages (`mmap(MAP_HUGETLB)` with transparent fallback, skips `mlock`, counts `HugePages_Free` in available RAM). Needs pre-allocated hugepages (`vm.nr_hugepages=20000`). Cuts load time ~26% (32.2 -> 23.8 s) and CPU-MoE expert latency 2.3-3.7% (+4-7% decode). | Linux hugetlb | identical |
+
+`--kv q8` on gfx1030 now also uses dedicated DPP attention (`attn_causal_mqa_256_q8_dpp_kernel`,
+18 KiB LDS, `v_dot4_i32_i8`, 42-51 VGPRs) and tiled Q8 indexer kernels (`indexer_scores_tiled64/128_f16_kernel<true>`),
+bringing 48K prompt throughput from 629.5 tok/s up to 1738-1810 tok/s while freeing 708 MiB VRAM (+205 expert slots).
 
 `--mtp` also loads the `nemochonk-mtp` drafter files made for the merbanan engine.
 In serve, decode goes 43.8 -> 46.4 tok/s with 75-80% of drafts kept. On this machine
@@ -342,3 +367,24 @@ the replay answers differ between runs only as much as two runs of one setting d
   input): bit-identical, 7 us less per MoE layer in a trace, but over ten CLI runs 4
   were ~4% slower (1 of 10 without it), so the mean got worse. Both halves are
   bandwidth-bound and overlap little.
+- VRAM MXFP4 SoA weight repacking (`MAYA_NC_MOE_SOA`): lossless TF-KL (ppl 6.152),
+  but net 0% on decode (VRAM MoE ~83 us is already hidden behind CPU-MoE 320-460 us)
+  and -1.1 to -2.1% slower on prefill (splitting scales 1.57 MB from nibbles doubles
+  cache misses).
+- Lower-VGPR `sacc[8][4]` / `sacc[4][4]` split-J and `K=64` tiles for Q8_0 prompt
+  GEMM: extra LDS reads outweighed occupancy gains (-4.5% to -30% slower than
+  `128 x 128` 8x8 with `#pragma unroll 2`).
+- Mapped host `token_embd` on HIP (`MAYA_NC_HIP_MAP_EMBD`) to enable MTP pipe graphs:
+  zero-copy PCIe reads inside `embed_tokens_q8_0_kernel` slowed both MTP drafting
+  (1.57 -> 1.98 ms) and long-context decode (94.3 -> 87.9 tok/s).
+- 2-row unrolled `rows_n_avxvnni` + 64-byte padded `up_rem`/`dn_next` in CPU-MoE:
+  -2.2 to -3.2% slower on Alder Lake (already DDR4-2933 bandwidth bound at ~37-38 GB/s;
+  using `--cpu-threads 6` for 1 thread per P-core instead of 10 gives +2.65% plain
+  decode cleanly).
+- Expanding `kVerifyWindow` from 8 to 12 or 16: cost 36-73 VRAM expert slots and hit
+  unspecialized `T > 8` kernels, dropping 48K lookup-heavy decode from 95.7 to
+  83.1-83.9 tok/s.
+- Larger `MAYA_NC_GDP_WY_WAVE` (32 or 64 chunks): spilled MALL/L2 working set (-1 to
+  -10% slower than default 8 chunks).
+- OS clock overrides (CPU governor `performance` + GPU DPM `high`): within run-to-run
+  noise of `powersave` / `auto` on this machine.
