@@ -20,8 +20,8 @@
 namespace maya::ds4::gguf::iq {
 
 // ggml type ids
-constexpr int kQ2_K = 10, kQ3_K = 11, kQ4_K = 12, kQ5_K = 13, kIQ2_XXS = 16, kIQ2_XS = 17, kIQ3_XXS = 18, kIQ1_S = 19,
-              kIQ4_NL = 20, kIQ3_S = 21, kIQ2_S = 22, kIQ4_XS = 23, kIQ1_M = 29;
+constexpr int kQ4_0 = 2, kQ2_K = 10, kQ3_K = 11, kQ4_K = 12, kQ5_K = 13, kIQ2_XXS = 16, kIQ2_XS = 17, kIQ3_XXS = 18,
+              kIQ1_S = 19, kIQ4_NL = 20, kIQ3_S = 21, kIQ2_S = 22, kIQ4_XS = 23, kIQ1_M = 29;
 // the dense matrices' types (a GGUF's attention, shared experts, output head - maya-mm3's MiniMax quants): the GEMVs
 // (mv), the FP16 rows (f16_rows) and decode_values only - not the routed experts' kernels
 constexpr int kQ8_0 = 8, kQ6_K = 14;
@@ -41,8 +41,8 @@ bool expert_supported(int type);
 bool down_supported(int type);
 /// Whether the GEMVs and FP16 rows take it (the experts' types and the dense ones: Q8_0, Q6_K).
 bool mv_supported(int type);
-/// Values a block of the type (32: Q8_0, IQ4_NL; 256: the others).
-inline int block_values(int type) { return type == kQ8_0 || type == kIQ4_NL ? 32 : 256; }
+/// Values a block of the type (32: Q4_0, Q8_0, IQ4_NL; 256: the others).
+inline int block_values(int type) { return type == kQ4_0 || type == kQ8_0 || type == kIQ4_NL ? 32 : 256; }
 /// Bytes of a block of the type (0: not one of these).
 int block_bytes(int type);
 /// Bytes of a row of k values (k a multiple of the type's block).
@@ -144,13 +144,22 @@ bool set_down(const SetArgs& a, cudaStream_t s);
 /// apart - as FP16 rows (ldd apart), the values the tensor-core tiles multiply (their loader's, rounded to FP16 the same
 /// way), for the caller's GEMM: the tiles decode an expert's weights again for every 64 of its rows.
 bool f16_rows(int type, const uint8_t* w, int k, int n, uint16_t* dst, int ldd, cudaStream_t s);
+/// Batched expert decode into contiguous FP16 slabs (up to 8 experts in one launch):
+/// when tr1 >= 0, decodes gate (tr0) and up (tr1) back-to-back per expert (2*n rows/expert);
+/// when tr1 < 0, decodes one matrix (tr0, n rows/expert).
+struct F16BatchSlots {
+    int slot[8];
+};
+bool f16_rows_experts_batch(int type, const uint8_t* wbase, size_t stride, size_t tr0, long long tr1,
+                            F16BatchSlots slots, int count, int k, int n, uint16_t* dst, int ldd, cudaStream_t s);
 /// dst[r] = x[idx[r]] for r < n (FP16 rows of k values; x ldx apart, dst k apart)
 void gather_f16(const uint16_t* x, int ldx, const int* idx, int n, int k, uint16_t* dst, cudaStream_t s);
 /// h[r][c] = FP16 of the tiles' clamped SwiGLU of gu[r][c] (gate) and gu[r][ff + c] (up), F32 rows ld apart
 void swiglu_f16(const float* gu, int ld, int n, int ff, float limit, uint16_t* h, int ldh, cudaStream_t s);
-/// The light form alone (the set's experts of at most 16 rows; the others untouched), for any of these types and MXFP4
-/// (tg / td 39: ds4_gguf.cu's experts): false (nothing launched) when it is switched off - the caller's tiles take every
-/// expert then; true: they take those of more rows (skip_le 16).
+/// The light form alone (the set's experts of at most light_rows(a.max_rows) rows; the others untouched), for any of
+/// these types and MXFP4 (tg / td 39: ds4_gguf.cu's experts): false (nothing launched) when it is switched off - the
+/// caller's tiles take every expert then; true: they take those of more rows (skip_le = light_rows(a.max_rows)).
+int light_rows(int max_rows = 0);
 bool light_gate_up(const SetArgs& a, cudaStream_t s);
 bool light_down(const SetArgs& a, cudaStream_t s);
 

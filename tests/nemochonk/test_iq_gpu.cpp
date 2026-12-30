@@ -318,9 +318,13 @@ bool run_cpu_tests() {
             std::fprintf(stderr, "FAIL: iq_cpu_expert_supported(%s) == false\n", nc::type_name(t));
             return false;
         }
-        for (int T : {1, 5, 13}) {
+        for (int T : {1, 2, 5, 13}) {
             all_ok &= test_cpu_iq_pair(p0, p1, t, t, T, 1);
             all_ok &= test_cpu_iq_pair(p0, p1, t, t, T, 2);
+        }
+        if (t == nc::T_IQ2_XXS || t == nc::T_IQ2_S) {
+            all_ok &= test_cpu_iq_pair(p0, p1, t, t, 64, 1);
+            all_ok &= test_cpu_iq_pair(p0, p1, t, t, 64, 2);
         }
     }
     // Homogeneous MXFP4 + mixed-type pairs (including Maya-S IQ2_S / IQ3_XXS)
@@ -335,6 +339,90 @@ bool run_cpu_tests() {
         for (int T : {1, 7}) {
             all_ok &= test_cpu_iq_pair(p0, p1, pr.first, pr.second, T, 1);
             all_ok &= test_cpu_iq_pair(p0, p1, pr.first, pr.second, T, 2);
+        }
+    }
+
+    // Targeted check of the 64-row q8_K CPU split path (split_q8k == true):
+    // exercises n_uniq in {1, 3, 4}, Fx in {256, 768, 4096} (up to n_sb_fx=16 / sb_rem[64] boundary),
+    // and uneven pair counts per expert (1, 3, 7, 9, 13, 17 -> non-multiples of c_step).
+    {
+        nc::thread_pool p_wide(8);
+        nc::thread_pool * pools[1] = { &p_wide };
+        nc::CpuIqMoeScratch scratch;
+        struct SplitCase { uint32_t up_t; uint32_t dn_t; int n_uniq; int Fx; std::vector<int> pairs_per_exp; };
+        const SplitCase cases[] = {
+            { nc::T_IQ2_S,   nc::T_IQ2_S,   1,  256, { 1 } },
+            { nc::T_IQ3_XXS, nc::T_IQ3_XXS, 3,  768, { 3, 7, 13 } },
+            { nc::T_IQ3_S,   nc::T_IQ2_S,   4,  768, { 1, 9, 5, 17 } },
+            { nc::T_IQ2_XS,  nc::T_IQ3_XXS, 1, 4096, { 11 } },
+        };
+        for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+            const auto & sc = cases[ci];
+            const int L = 256, Fx = sc.Fx, n_uniq = sc.n_uniq;
+            int T = 0;
+            for (int c : sc.pairs_per_exp) { T = std::max(T, c); }
+            Rng rng(0x5A170000ull ^ (uint64_t) ci * 997ull);
+            const size_t up_rb = nc::row_bytes(sc.up_t, (uint64_t) L);
+            const size_t dn_rb = nc::row_bytes(sc.dn_t, (uint64_t) Fx);
+            const size_t up_es = (size_t) Fx * up_rb;
+            const size_t dn_es = (size_t) L * dn_rb;
+            std::vector<uint8_t> W_up = make_random_weights(sc.up_t, n_uniq * Fx, L, rng.next_u64());
+            std::vector<uint8_t> W_dn = make_random_weights(sc.dn_t, n_uniq * L, Fx, rng.next_u64());
+            std::vector<const uint8_t *> up_p(n_uniq), dn_p(n_uniq);
+            for (int u = 0; u < n_uniq; ++u) {
+                up_p[u] = W_up.data() + (size_t) u * up_es;
+                dn_p[u] = W_dn.data() + (size_t) u * dn_es;
+            }
+            const uint8_t * const * up_arr[1] = { up_p.data() };
+            const uint8_t * const * dn_arr[1] = { dn_p.data() };
+
+            std::vector<float> latent((size_t) T * (size_t) L);
+            for (float & v : latent) { v = rng.next_f32(-1.1f, 1.1f); }
+            std::vector<int32_t> exp_off(n_uniq + 1, 0), pair_toks;
+            std::vector<float>   pair_wts;
+            for (int u = 0; u < n_uniq; ++u) {
+                for (int p = 0; p < sc.pairs_per_exp[(size_t) u]; ++p) {
+                    pair_toks.push_back(p % T);
+                    pair_wts.push_back(rng.next_f32(0.15f, 0.85f));
+                }
+                exp_off[u + 1] = (int32_t) pair_toks.size();
+            }
+
+            // FP32 reference
+            std::vector<float> ref_out((size_t) T * (size_t) L, 0.0f);
+            std::vector<float> wrow_up(L), wrow_dn(Fx), h_tmp(Fx);
+            for (int u = 0; u < n_uniq; ++u) {
+                for (int p = exp_off[u]; p < exp_off[u + 1]; ++p) {
+                    const int t = pair_toks[p];
+                    const float wt = pair_wts[p];
+                    const float * x = latent.data() + (size_t) t * (size_t) L;
+                    for (int r = 0; r < Fx; ++r) {
+                        nc::dequantize_row(sc.up_t, up_p[u] + (size_t) r * up_rb, wrow_up.data(), L);
+                        double acc = 0.0;
+                        for (int i = 0; i < L; ++i) { acc += (double) wrow_up[i] * (double) x[i]; }
+                        h_tmp[r] = clamped_relu2((float) acc);
+                    }
+                    float * dst = ref_out.data() + (size_t) t * (size_t) L;
+                    for (int r = 0; r < L; ++r) {
+                        nc::dequantize_row(sc.dn_t, dn_p[u] + (size_t) r * dn_rb, wrow_dn.data(), Fx);
+                        double acc = 0.0;
+                        for (int i = 0; i < Fx; ++i) { acc += (double) wrow_dn[i] * (double) h_tmp[i]; }
+                        dst[r] += wt * (float) acc;
+                    }
+                }
+            }
+
+            std::vector<float> got_out((size_t) T * (size_t) L, 0.0f);
+            nc::iq_moe_cpu_batch(pools, 1, scratch, sc.up_t, sc.dn_t, n_uniq,
+                                 up_arr, dn_arr, exp_off.data(), pair_toks.data(), pair_wts.data(),
+                                 latent.data(), got_out.data(), T, L, Fx);
+            const ErrStats st = compare_vecs(got_out.data(), ref_out.data(), got_out.size());
+            if (!(st.rms_rel < 0.025f)) {
+                std::fprintf(stderr,
+                             "FAIL CPU split_q8k case %zu (%s/%s, n_uniq=%d, Fx=%d): rms_rel=%.5f max_abs=%.5f\n",
+                             ci, nc::type_name(sc.up_t), nc::type_name(sc.dn_t), n_uniq, Fx, st.rms_rel, st.max_abs);
+                all_ok = false;
+            }
         }
     }
     std::printf("CPU IQ MoE tests: %s\n", all_ok ? "PASS" : "FAIL");
@@ -691,6 +779,35 @@ bool test_gpu_type(uint32_t type, bool has_hip_wmma, bool has_cuda_wmma) {
             }
         }
 
+        // 2b. CUDA tiled grouped dp4a (non-WMMA / Pascal path: IQ2_XXS, IQ2_S, IQ3_S)
+        if (nc::iq_gpu_tiled_supported(type) && T == 40) {
+            DevBuf d_yt((size_t) n_pairs * Fx * sizeof(float));
+            DevBuf d_st((size_t) n_pairs * L * sizeof(float));
+            nc::iq_gpu_launch_moe_grouped_tiled_dp4a(type, false, (const uint8_t *) d_W_up.ptr, nullptr, up_es,
+                                                     L, Fx, k, n_exp,
+                                                     (const int32_t *) d_uniq.ptr, (const int32_t *) d_off.ptr,
+                                                     (const int32_t *) d_sp.ptr, (const int32_t *) d_nu.ptr,
+                                                     nullptr, (const int8_t *) d_xq.ptr, (const float *) d_xd.ptr,
+                                                     (float *) d_yt.ptr, false, nullptr);
+            nc::iq_gpu_launch_moe_grouped_tiled_dp4a(type, true, (const uint8_t *) d_W_dn.ptr, nullptr, dn_es,
+                                                     Fx, L, 0, n_exp,
+                                                     (const int32_t *) d_uniq.ptr, (const int32_t *) d_off.ptr,
+                                                     (const int32_t *) d_sp.ptr, (const int32_t *) d_nu.ptr,
+                                                     (const float *) d_wts.ptr, (const int8_t *) d_yq.ptr, (const float *) d_yd.ptr,
+                                                     (float *) d_st.ptr, false, nullptr);
+            nc::iq_gpu_sync();
+            std::vector<float> h_yt((size_t) n_pairs * Fx), h_st((size_t) n_pairs * L);
+            nc::iq_gpu_d2h(h_yt.data(), d_yt.ptr, h_yt.size() * sizeof(float));
+            nc::iq_gpu_d2h(h_st.data(), d_st.ptr, h_st.size() * sizeof(float));
+            ErrStats st_u = compare_vecs(h_yt.data(), ref_y.data(), h_yt.size());
+            ErrStats st_d = compare_vecs(h_st.data(), ref_slot.data(), h_st.size());
+            if (st_u.rms_rel > 2e-4f || st_d.rms_rel > 2e-4f) {
+                std::fprintf(stderr, "FAIL GPU tiled_moe_dp4a(%s, T=%d): up_rms=%.6f dn_rms=%.6f\n",
+                             nc::type_name(type), T, st_u.rms_rel, st_d.rms_rel);
+                ok = false;
+            }
+        }
+
         // 3. HIP RDNA BF16 WMMA grouped prefill (when running on gfx11xx/gfx12xx)
         if (has_hip_wmma && nc::iq_gpu_wmma_supported(type) && T == 40) {
             std::vector<uint16_t> h_x_bf16((size_t) T * L);
@@ -879,6 +996,48 @@ bool test_gpu_type(uint32_t type, bool has_hip_wmma, bool has_cuda_wmma) {
                 std::fprintf(stderr, "FAIL GPU dense_dp4a(%s, T=%d, relu2=%d): rms_rel=%.6f max_abs=%.6f\n",
                              nc::type_name(type), T, (int) relu2, st.rms_rel, st.max_abs);
                 ok = false;
+            }
+        }
+    }
+
+    // 5b. Tiled dense dp4a GEMM (T = 19 -> PN=2 narrow, T = 73 -> PN=4 wide, both relu2=false and true)
+    if (nc::iq_gpu_dense_tiled_supported(type)) {
+        for (int T : {19, 73}) {
+            std::vector<float> h_x((size_t) T * L);
+            for (float & v : h_x) { v = rng.next_f32(-1.0f, 1.0f); }
+            std::vector<int8_t> h_xq;
+            std::vector<float>  h_xd, h_xrec;
+            quantize_q8_32_host(h_x.data(), L, T, h_xq, h_xd, h_xrec);
+
+            DevBuf d_xq(h_xq.size());
+            DevBuf d_xd(h_xd.size() * sizeof(float));
+            DevBuf d_y((size_t) T * Fx * sizeof(float));
+            nc::iq_gpu_h2d(d_xq.ptr, h_xq.data(), h_xq.size());
+            nc::iq_gpu_h2d(d_xd.ptr, h_xd.data(), h_xd.size() * sizeof(float));
+
+            for (bool relu2 : {false, true}) {
+                nc::iq_gpu_launch_dense_tiled_dp4a(type, (const uint8_t *) d_W_up.ptr,
+                                                   (const int8_t *) d_xq.ptr, (const float *) d_xd.ptr,
+                                                   (float *) d_y.ptr, Fx, Fx, L, T, relu2, nullptr);
+                nc::iq_gpu_sync();
+                std::vector<float> h_y((size_t) T * Fx);
+                nc::iq_gpu_d2h(h_y.data(), d_y.ptr, h_y.size() * sizeof(float));
+
+                std::vector<float> ref_y((size_t) T * Fx);
+                for (int t = 0; t < T; ++t) {
+                    for (int r = 0; r < Fx; ++r) {
+                        const float * wr = ref_W_up.data() + (size_t) r * L;
+                        double acc = 0.0;
+                        for (int i = 0; i < L; ++i) { acc += (double) wr[i] * (double) h_xrec[(size_t) t * L + i]; }
+                        ref_y[(size_t) t * Fx + r] = relu2 ? clamped_relu2((float) acc) : (float) acc;
+                    }
+                }
+                ErrStats st = compare_vecs(h_y.data(), ref_y.data(), h_y.size());
+                if (st.rms_rel > 2e-4f || st.max_abs > 5e-3f) {
+                    std::fprintf(stderr, "FAIL GPU dense_tiled_dp4a(%s, T=%d, relu2=%d): rms_rel=%.6f max_abs=%.6f\n",
+                                 nc::type_name(type), T, (int) relu2, st.rms_rel, st.max_abs);
+                    ok = false;
+                }
             }
         }
     }

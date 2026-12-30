@@ -144,7 +144,7 @@ export const DEFAULTS = {thinking: "high", temperature: 0.6, top_p: 0.95, top_k:
 export const PENALTIES = ["repetition_penalty", "frequency_penalty", "presence_penalty"];
 // CYBER-FROST-3.8-PS (Qwen3.8's template, thinking always on): Off (the think block closed the way its Qwen base writes
 // thinking off - frontend.ChatTemplate) and its three reasoning efforts, low / medium / xhigh
-// Hy4-flash (Tencent's template): High, or Off (its no_think) - the only two it is made for
+// Hy4.1-Flash (Tencent's template): High, or Off (its no_think) - the only two it is made for
 // Inkling 2 (thinkingmachines' template: an effort level 0 .. 0.99 by name, its author's levels): Off (effort 0, the
 // answer's text opened at once - the server's), Low 0.2, Medium 0.7, High 0.9 (its template's default, "auto") and Max
 // 0.99 (its xhigh is the same 0.99; its minimal, 0.1, the server reads as off - as a client's "minimal" for every model)
@@ -175,7 +175,7 @@ export const THINK_TITLES = {
             high: "Effort high: it decides whether to think, and thinks it through",
             xhigh: "Effort extra-high: it decides whether to think, and thinks hard",
             max: "Effort max: it decides whether to think - the most thorough, and the longest"},
-  hy4: {none: "No thinking: it answers right away (Hy4's no_think)", high: "Hy4's High: thinks it through (its default)"},
+  hy4: {none: "No thinking: it answers right away (Hy4.1-Flash's no_think)", high: "Hy4.1-Flash's High: thinks it through (its default)"},
   ik2: {none: "No thinking: it answers right away (effort 0)", low: "Effort 0.2: a short think",
         medium: "Effort 0.7: a moderate think", high: "Effort 0.9 (its default): thinks it through",
         max: "Effort 0.99: the most thorough, and the longest"},
@@ -200,16 +200,19 @@ const isQwen4 = (model) => QWEN4_RX.test(model || "") && !/cyber-frost/i.test(mo
 // the running model's family, its thinking levels (THINKING, LEVELS: live bindings) and their titles
 export const familyOf = (model = S.health.model) =>
   (/deepseek/i.test(model || "") ? "deepseek" : /minimax/i.test(model || "") ? "minimax"
-    : /nemochonk/i.test(model || "") ? "nemochonk"
+    : /nemochonk|\bmistral[-_ ]?5[-_ ]?nano\b/i.test(model || "") ? "nemochonk"
     : isQwen4(model) ? "qwen4" : /cyber-frost|qwen/i.test(model || "") ? "qwen" : /hy4/i.test(model || "") ? "hy4"
     : /inkling/i.test(model || "") ? "ik2" : /^ling-/i.test(model || "") ? "ling" : "glm");
 export let THINKING = THINK_LEVELS.glm;
 export let LEVELS = [];
-export function setFamily(model) {
+export function setFamily(model, levels = null) {
   const f = familyOf(model);
-  THINKING = THINK_LEVELS[f];
+  const valid = (f === "nemochonk" && Array.isArray(levels))
+    ? levels.filter((id) => THINK_LEVELS.nemochonk.includes(id))
+    : [];
+  THINKING = valid.length ? valid : THINK_LEVELS[f];
   LEVELS = THINKING.map((id) => ({id, name: LEVEL[id][0], desc: (f === "minimax" && LEVEL_MINIMAX[id]) || LEVEL[id][1]}));
-  DEFAULTS.thinking = THINK_DEFAULT[f];
+  DEFAULTS.thinking = THINKING.includes(THINK_DEFAULT[f]) ? THINK_DEFAULT[f] : THINKING[0];
   return f;
 }
 setFamily("");
@@ -254,7 +257,7 @@ function ownKeyOnce(key) {
 }
 export const prefsKey = () => ownKeyOnce(isGlm53() ? GLM53_KEY
   : {deepseek: "sampling_deepseek", minimax: "sampling_minimax", qwen: "sampling_qwen", hy4: "sampling_hy4",
-     ik2: "sampling_ik2", ling: "sampling_ling", qwen4: "sampling_qwen4"}[familyOf()] || "sampling");
+     ik2: "sampling_ik2", ling: "sampling_ling", qwen4: "sampling_qwen4", nemochonk: "sampling_nemochonk"}[familyOf()] || "sampling");
 export let P = null;                     // the running model's chat settings: its defaults, then its user's own choices
 // stored: only what the user chose (a preset, a slider, a level) - the model's own defaults fill the rest, so they apply
 // until its user picks something.  Before (prefs_v 3) a change saved every value as it was then, the defaults too:

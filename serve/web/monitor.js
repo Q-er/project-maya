@@ -3,7 +3,7 @@
 import {html, useRef, useState} from "./preact.js";
 import {GIB, ago, ctxfmt, fmt, gb, isPhone, kfmt, rate, store} from "./lib.js";
 import {S, copyText, emit, toast} from "./state.js";
-import {fetchReport, nemochonkOnCpu, qwen4moeOnCpu, reqAll, speculationView, tierShares} from "./server.js";
+import {fetchReport, liveRows, nemochonkOnCpu, qwen4moeOnCpu, reqAll, speculationView, tierShares} from "./server.js";
 import {newChat} from "./chats.js";
 import {setSide, status} from "./sidebar.js";
 import {Icon} from "./ui.js";
@@ -137,6 +137,7 @@ function drafterName(name) {
 function RightNow({m}) {
   const live = m.live || {}, last = (m.requests || [])[0], eng = m.engine || {};
   const took = (s) => (s == null ? "" : s < 90 ? ` · ${fmt(s, s < 10 ? 1 : 0)} s` : ` · ${fmt(Math.floor(s / 60))} min ${fmt(s % 60)} s`);
+  const rows = liveRows(live);                       // one bar per request in the engine now (live.requests); [] without it
   let label = "Idle", tone = "muted", detail = "waiting for a request", pct = null, ptone = "accent";
   if (S.reload) {
     label = "Reloading"; tone = "info"; ptone = "info"; detail = `a ${ctxfmt(S.reload.to)} context`;
@@ -152,14 +153,23 @@ function RightNow({m}) {
     detail = `last answer: ${fmt(last.output_tokens)} tokens${took(last.duration_s)}`;
   }
   const running = live.state !== "idle";
+  // the prompt read line: the one request's own (live.requests), else the engine's latest reading (an older server)
+  const one = rows.length === 1 ? live.requests[0] : null;
+  const promptRead = one && one.prompt_total ? [one.prompt_read || 0, one.prompt_total]
+    : !rows.length && running && live.prompt_total ? [live.prompt_read || 0, live.prompt_total] : null;
   return html`<section class="card card--side" aria-label="Right now">
     <span class="card__title">Right now</span>
-    <div class="now"><${Badge} tone=${tone}>${label}<//><span class="now__detail num">${detail}</span></div>
+    ${rows.length ? html`<div class="reqs">${rows.map((r) => html`<div class="req" key=${r.id}>
+      <div class="now"><${Badge} tone=${r.tone}>${r.label}<//><span class="now__detail num">${r.detail}</span></div>
+      ${r.pct != null ? html`<div class="bar" data-tone=${r.ptone} role="progressbar" aria-valuenow=${Math.round(r.pct)} aria-valuemin="0" aria-valuemax="100"
+        aria-label=${r.label}><span style=${`width:${r.pct}%`}></span></div>` : null}
+    </div>`)}</div>`
+      : html`<div class="now"><${Badge} tone=${tone}>${label}<//><span class="now__detail num">${detail}</span></div>
     ${pct != null ? html`<div class="bar" data-tone=${ptone} role="progressbar" aria-valuenow=${Math.round(pct)} aria-valuemin="0" aria-valuemax="100"
-      aria-label=${label}><span style=${`width:${pct}%`}></span></div>` : null}
+      aria-label=${label}><span style=${`width:${pct}%`}></span></div>` : null}`}
     <dl class="kv">
-      ${running && live.prompt_total ? html`<dt>Prompt read</dt><dd class="num">${fmt(live.prompt_read)} of ${fmt(live.prompt_total)}</dd>`
-        : last ? html`<dt>Reused from the cache</dt><dd class="num">${fmt(last.reused || 0)} tokens</dd>` : null}
+      ${promptRead ? html`<dt>Prompt read</dt><dd class="num">${fmt(promptRead[0])} of ${fmt(promptRead[1])}</dd>`
+        : last && rows.length <= 1 ? html`<dt>Reused from the cache</dt><dd class="num">${fmt(last.reused || 0)} tokens</dd>` : null}
       <dt>Answers at once</dt><dd class="num">${fmt(live.active || 0)}</dd>
       <dt>Waiting</dt><dd class="num">${live.queued > 0 ? fmt(live.queued) : "none"}</dd>
     </dl>
@@ -173,9 +183,16 @@ function ContextCard({m}) {
   const live = m.live || {}, last = (m.requests || [])[0], eng = m.engine || {};
   const max = eng.max_context || 0;
   if (!max) return null;
+  const rows = Array.isArray(live.requests) ? live.requests.filter((r) => r.state === "reading" || r.state === "generating") : [];
   const running = live.state === "reading" || live.state === "generating";
   let prompt = 0, reused = null, written = 0, what = "";
-  if (running) {
+  if (rows.length) {
+    // several answers at once (--parallel): the fullest one, nearest the context - its numbers stay put, where the
+    // single live fields switched between the requests
+    const pick = rows.reduce((a, b) => (b.prompt_tokens + b.generated) > (a.prompt_tokens + a.generated) ? b : a);
+    prompt = pick.prompt_tokens || 0; reused = pick.prompt_reused; written = pick.generated || 0;
+    what = rows.length > 1 ? `the fullest of ${fmt(rows.length)} answers at once` : "the request being answered";
+  } else if (running) {
     prompt = live.prompt_tokens || 0; reused = live.prompt_reused; written = live.generated || 0;
     what = live.active > 1 ? `the newest of ${fmt(live.active)} answers being written` : "the request being answered";
   } else if (last) {
@@ -356,12 +373,15 @@ export function memoryTopology(m = {}) {
 function Tiers({t, eng, hw, gpuMap}) {
   const hy4 = !!(eng && eng.engine_kind === "hy4");
   const q4Gpu = !!(eng && eng.engine_kind === "qwen4moe" && !qwen4moeOnCpu(eng) && +eng.experts > 0 &&
-                   (+eng.vram_slots > 0 || +eng.expert_slots > 0));
-  // (Hy4-Flash and GPU Qwen4: where their experts live is known at the start from INFO - shown from the start, before
-  //  an answer's readings; the others' from their STAT lines)
-  if (!(t && t.now) && !(hy4 && +eng.experts > 0) && !q4Gpu) return null;
+                   (eng.vram_slots != null || eng.expert_slots != null || eng.ram_slots != null));
+  // (NemoChonk: its INFO line has the experts' homes too (expert_slots, ram_slots) - shown before the first answer)
+  const ncGpu = !!(eng && eng.engine_kind === "nemochonk" && !nemochonkOnCpu(eng) && +eng.experts > 0 &&
+                   (eng.expert_slots != null || eng.ram_slots != null));
+  // (Hy4-Flash, GPU Qwen4 and GPU NemoChonk: where their experts live is known at the start from INFO - shown from the
+  //  start, before an answer's readings; the others' from their STAT lines)
+  if (!(t && t.now) && !(hy4 && +eng.experts > 0) && !q4Gpu && !ncGpu) return null;
   // (STAT lines with no expert tiers - an engine's drafting figures alone: nothing to show here)
-  if (!hy4 && !q4Gpu && t.now.vram_used == null && t.now.ram_used == null) return null;
+  if (!hy4 && !q4Gpu && !ncGpu && t.now.vram_used == null && t.now.ram_used == null) return null;
   const ds4 = !!(eng && eng.engine_kind === "ds4");
   const set = tierSet(eng);
   const n = (t && t.now) || {}, h = (t && t.history) || {};
@@ -397,7 +417,7 @@ function Tiers({t, eng, hw, gpuMap}) {
   const pc = (x) => (100 * x) / total;
   return html`<section class=${`card${stale ? " is-stale" : ""}`} aria-label="Where the experts live">
     <div class="card__head"><span class="card__title">${helper ? "Primary cache and RAM backing" : "Where the experts live"}</span>
-      <span class="card__sub">${age == null ? ((hy4 || q4Gpu) ? `${fmt(total)} routed experts · no answer yet` : "")
+      <span class="card__sub">${age == null ? ((hy4 || q4Gpu || ncGpu) ? `${fmt(total)} routed experts · no answer yet` : "")
         : stale ? `last reading ${ago(age)} ago, from the last answer` : `live · ${fmt(total)} routed experts`}</span></div>
     <div class="tierbar" role="img" aria-label=${hy4 ? `${fmt(pc(vu), 0)}% of the experts in VRAM, ${fmt(pc(ru), 0)}% in RAM, computed on the CPU`
       : `${fmt(pc(vu), 0)}% of the experts in ${vramLabel}, ${fmt(pc(ru), 0)}% in ${ramLabel}, ${fmt(pc(disk), 0)}% on the SSD only`}>
@@ -456,14 +476,18 @@ export const gpuName = (g) => {
   const short = raw.replace(/^NVIDIA /, "").replace(/^GeForce /, "").replace(/^AMD /, "").replace(/^Radeon (?=[A-Za-z])/, "");
   return short || raw;
 };
-export function gpuRestLabel(m) {
+export function gpuRestLabel(m, g = null) {
+  const gname = String((g && g.name) || "");
+  if (/\b(AMD|Radeon)\b/i.test(gname)) return "HIP and the rest";
+  if (/\bIntel\b/i.test(gname)) return "SYCL and the rest";
+  if (/\b(NVIDIA|GeForce|RTX|GTX|Tesla|Quadro|A100|H100|H200|B200|L40|V100)\b/i.test(gname)) return "CUDA and the rest";
   const be = String(((m || {}).hardware_static || {}).gpu_backend || ((m || {}).engine || {}).backend || "").toLowerCase();
   if (be === "hip" || be === "amd") return "HIP and the rest";
   if (be === "intel" || be === "sycl") return "SYCL and the rest";
   if (be === "cuda" || be === "nvidia") return "CUDA and the rest";
   const name = String(((m || {}).hardware_static || {}).gpu_name || "");
-  if (/\b(AMD|Radeon)\b/i.test(name)) return "HIP and the rest";
-  if (/\bIntel\b/i.test(name)) return "SYCL and the rest";
+  if (/\b(AMD|Radeon)\b/i.test(name) && !/\b(NVIDIA|GeForce|RTX)\b/i.test(name)) return "HIP and the rest";
+  if (/\bIntel\b/i.test(name) && !/\b(NVIDIA|GeForce|RTX)\b/i.test(name)) return "SYCL and the rest";
   return "CUDA and the rest";
 }
 export function gpuLinkLabel(r) {
@@ -570,10 +594,9 @@ function GpuMap({m}) {
   }
   if (!map || !map.length) return null;
   const eng = m.engine || {}, live = m.live || {}, one = map.length === 1, fold = !one && !plain;
-  const restLabel = gpuRestLabel(m);
   const byIndex = Object.fromEntries(reads.map((r) => [String(r.index), r]));
   const rows = map.map((g) => ({g, key: gpuKey(g), read: one ? null : byIndex[String(g.index)],
-                                segs: plain ? [{key: "used", label: "In use", bytes: g.parts.used}, {key: "free", label: "Free", bytes: g.free}] : gpuSegs(g, eng, restLabel)}));
+                                segs: plain ? [{key: "used", label: "In use", bytes: g.parts.used}, {key: "free", label: "Free", bytes: g.free}] : gpuSegs(g, eng, gpuRestLabel(m, g))}));
   const isOpen = (r) => !plain && (one || r.key === open);
   const sum = (f) => map.reduce((a, g) => a + (f(g) || 0), 0);
   const total = sum((g) => g.total), used = sum((g) => g.total - (g.free || 0));
@@ -581,6 +604,7 @@ function GpuMap({m}) {
   // the key: each part's GB over all the GPUs
   const tot = {}, label = {};
   for (const r of rows) for (const s of r.segs) { tot[s.key] = (tot[s.key] || 0) + s.bytes; label[s.key] = s.label; }
+  if (new Set(rows.map((r) => gpuRestLabel(m, r.g))).size > 1) label.rest = "Driver and the rest";
   // what is happening now: a prompt borrows the pools' tails, the vision encoder GPU 0's
   const vis = map.find((g) => g.vision_lent);
   const lentNow = reading ? sum((g) => !g.vision_lent && g.borrow > 0 && (g.parts || {}).pool > 0 ? Math.min(g.borrow, g.parts.pool) : 0) : 0;

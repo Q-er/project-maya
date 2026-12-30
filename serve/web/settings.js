@@ -10,7 +10,7 @@ import {MOD, SUPPORT_URL, api, cfmt, ctxfmt, fmt, gb, isPhone, modelName, store}
 import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, S, confirmDialog, copyText, emit, presetOf, resetPrefs, savePrefs, schemeChoice, setScheme, setTheme,
         themeChoice, thinkTitles, toast} from "./state.js";
 import {usd} from "./sidebar.js";
-import {GLM_KV_BYTES, NEMOCHONK_KV_BYTES, QWEN4MOE_KV_BYTES, confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadCtxInfo, loadMcp, loadPortInfo, loadShared,
+import {GLM_KV_BYTES, nemochonkLiveKv, QWEN4MOE_KV_BYTES, confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadCtxInfo, loadMcp, loadPortInfo, loadShared,
         budgetError, loadThinkBudget, nemochonkOnCpu, qwen4moeOnCpu, saveThinkBudget, loadTime, loadUpdate, saveShared, startUpdate, syncShared} from "./server.js";
 import {ablateOf, chatInstructions, clearBrowser, estimateTokens, setAblate, updateCtxMeter} from "./chats.js";
 import {codeBlock, onCodeClick} from "./md.js";
@@ -47,7 +47,7 @@ const Row = ({label, sub, children, htmlFor, cls = ""}) => html`<div class=${`se
 
 // the engines by their INFO engine_kind
 const ENGINES = {"glm-fast": "GLM fast path", ds4: "DeepSeek-V4.1 (maya-ds4)", mm3: "MiniMax-M3.1 (maya-mm3)",
-                 hy4: "Hy4-Flash (maya-hy4)", ik2: "Inkling 2 (maya-ik2)", ling: "Ling-3.2-air (maya-ling)",
+                 hy4: "Hy4.1-Flash (maya-hy4)", ik2: "Inkling 2 (maya-ik2)", ling: "Ling-3.2-air (maya-ling)",
                  qwen4moe: "Qwen4 MoE (maya-qwen4moe)", nemochonk: "NemoChonk (maya-nemochonk)"};
 // maya-ling's INFO spec=: what its start decided (the measurement where --drafting is auto)
 const LING_SPEC = {"mtp+lookup": "MTP and the prompt lookup: the model's draft block and text copied from the chat propose tokens, the full model checks them",
@@ -91,7 +91,7 @@ function ModelCtx() {
   // (the same line as the Models page's slider: the engine's measurement; GLM's streamed cache: 12 KB a token in RAM)
   const glmWin = eng.engine_kind === "glm-fast" && c && +c.kv_resident > 0 ? +c.kv_resident : 0;
   // (maya-qwen4moe / maya-nemochonk on the CPU: their whole cache in RAM, FP32 bytes a token)
-  const cpuKv = qwen4moeOnCpu(eng) ? QWEN4MOE_KV_BYTES.cpu : nemochonkOnCpu(eng) ? NEMOCHONK_KV_BYTES.cpu : 0;
+  const cpuKv = qwen4moeOnCpu(eng) ? QWEN4MOE_KV_BYTES.cpu : nemochonkOnCpu(eng) ? nemochonkLiveKv(eng, v) : 0;
   const est = S.reload ? `Reloading with a ${ctxfmt(S.reload.to)} context…`
     : ctxHint(v, {live: true, now: c && c.context, win: glmWin, whole: true, ram: glmWin ? GLM_KV_BYTES : 0,
                   host: cpuKv});
@@ -483,7 +483,9 @@ function UpdateCard() {
   if (!w && (!u || !u.enabled)) return null;
   const latest = (u && u.latest) || {}, state = u && u.state;
   const when = u && u.checked ? new Date(u.checked * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}) : "";
-  const notes = latest.url ? html`<a class="btn btn--secondary btn--sm" href=${latest.url} target="_blank" rel="noopener">What's new</a>` : null;
+  const safeUrl = latest.url && /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/releases\/tag\/v?\d+\.\d+\.\d+$/i.test(latest.url)
+    ? latest.url : null;
+  const notes = safeUrl ? html`<a class="btn btn--secondary btn--sm" href=${safeUrl} target="_blank" rel="noopener">What's new</a>` : null;
   const again = (label) => html`<button type="button" class="btn btn--secondary btn--sm" onClick=${() => loadUpdate(true)}>${label}</button>`;
   let tone = "", icon = "info", title, text = "", how = "", acts = null;
   if (w || (state && state.state === "updating")) {
@@ -497,27 +499,23 @@ function UpdateCard() {
     title = "The update did not happen";
     text = state.error || "";
     acts = html`${notes}${u.can_update ? html`<button type="button" class="btn btn--primary btn--sm" onClick=${startUpdate}>Try again</button>` : null}`;
+  } else if (u.error) {
+    icon = "warning";
+    title = "Couldn't check for updates";
+    text = `${u.error}. Project Maya v${u.current || "?"} is running.`;
+    if (u.by_hand) how = `Update by hand: ${u.by_hand}.`;
+    acts = again("Try again");
   } else if (u.newer) {
     tone = "accent"; icon = "download";
     title = `Project Maya v${latest.version} is out`;
     text = latest.summary || "";
     if (!u.can_update) how = `Update by hand: ${u.by_hand}. This page can't, because ${u.blocker}.`;
     acts = html`${notes}${u.can_update ? html`<button type="button" class="btn btn--primary btn--sm" onClick=${startUpdate}>Update to v${latest.version}</button>` : null}`;
-  } else if (u.error) {
-    icon = "warning";
-    title = "Couldn't check for updates";
-    text = `${u.error}. Project Maya v${u.current || "?"} is running.`;
-    acts = again("Try again");
   } else if (u.latest) {
     tone = "ok"; icon = "check";
     title = "Up to date";
     text = `v${u.current} is the latest release. Checked on GitHub${when ? ` at ${when}` : ""}.`;
     acts = again("Check again");
-  } else if (eng.engine_kind === "nemochonk") {
-    const cpu = nemochonkOnCpu(eng), t = eng.kv_type || (cpu ? "f32" : eng.kv);
-    kv = `${{f32: "32-bit (FP32)", f16: "16-bit (F16)", q8: "8-bit (Q8)"}[t] || t}, ` +
-         `${cpu ? `in RAM${eng.kv_type ? "" : ", as the CPU backend keeps it whatever --kv says"}` : "all in VRAM"}` +
-         " (8 attention layers; the other 40 keep a fixed-size state)";
   } else {
     title = "Checking for updates…";
   }
@@ -586,6 +584,7 @@ export function facts() {   // (exported for serve/test_dashboard.py)
                 : eng.engine_kind === "nemochonk"
                 ? "Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya" : null],
     ["Context", eng.max_context ? `${fmt(eng.max_context)} tokens` : null],
+    ["Answers at once", eng.engine_kind === "nemochonk" && +eng.parallel > 0 ? fmt(eng.parallel) : null],
     ["Trained for", eng.trained_context ? `up to ${fmt(eng.trained_context)} tokens` : null],
     ["KV cache", kv],
     // (maya-hy4: the experts in VRAM, the others computed on the CPU from RAM - none read from the SSD)
@@ -601,7 +600,7 @@ export function facts() {   // (exported for serve/test_dashboard.py)
                  `${+eng.expert_slots + (+eng.ram_slots || 0) >= +eng.experts ? "" : ", the rest read from the SSD"}` : null],
     ["Speculation", eng.engine_kind === "ling" ? LING_SPEC[eng.spec] || null
                   : eng.engine_kind === "qwen4moe" ? QWEN4MOE_SPEC[eng.spec === "off" && qwen4moeOnCpu(eng) ? "cpu" : eng.spec] || null
-                  : eng.engine_kind === "nemochonk" ? QWEN4MOE_SPEC[eng.spec] || null
+                  : eng.engine_kind === "nemochonk" ? (["none", "off"].includes(eng.spec) ? "off" : QWEN4MOE_SPEC[eng.spec] || null)
                   : eng.engine_kind === "hy4" && !+eng.dspark && !+eng.mtp ? "off: drafting is not available for Hy4-Flash's files yet"
                   : eng.dspark != null && !(eng.engine_kind === "hy4" && +eng.mtp)
                   ? (+eng.dspark ? "DSpark: its drafter proposes a few tokens at a time, the full model checks them" +

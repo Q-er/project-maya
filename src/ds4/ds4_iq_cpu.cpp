@@ -1669,20 +1669,20 @@ bool own(int type) {
                 const char* e = std::getenv("DS4_IQ2V");
                 return e == nullptr || std::atoi(e) != 0;
             }();
-            bool vok[4] = {false, v_on && isa().avx2, v_on && isa().avx2 && isa().vnni256 && kc::iq2v::vnni_form(),
-                           v_on && isa().z512};
-            for (int v = 1; v <= 3; ++v)
+            bool vok[5] = {false, v_on && isa().avx2, v_on && isa().avx2 && isa().vnni256 && kc::iq2v::vnni_form(),
+                           v_on && isa().z512, v_on && isa().avx2};   // (4: AVX2, grid by scalar loads - Zen 3's best)
+            for (int v = 1; v <= 4; ++v)
                 if (vok[v]) {
                     gv = v;
                     vok[v] = own_check(type);
                     gv = 0;
                 }
-            double tvs[4] = {1e30, 1e30, 1e30, 1e30};
+            double tvs[5] = {1e30, 1e30, 1e30, 1e30, 1e30};
             for (int it = 0; it < 5; ++it)
-                for (int v = 1; v <= 3; ++v)
+                for (int v = 1; v <= 4; ++v)
                     if (vok[v]) tvs[v] = std::min(tvs[v], time_variant(type, 2 + v, nt, &big));
             int best = 0;
-            for (int v = 1; v <= 3; ++v) {
+            for (int v = 1; v <= 4; ++v) {
                 if (vok[v] && tvs[v] < tv) tv = tvs[v], best = v;
                 vrep += " v" + std::to_string(v) + " " + (vok[v] ? std::to_string((int) tvs[v]) : std::string("-"));
             }
@@ -1974,6 +1974,27 @@ static bool iq1v_check_exact(int type, Fn&& fn, int nt = 3) {
             dot(n, &want, 0, w.data() + (size_t) r * rb, 0, ap[(size_t) t], 0, 1);
             if (std::memcmp(&got[(size_t) t * rows + r], &want, 4) != 0) return false;
         }
+    if (type == GGML_TYPE_IQ1_M) {
+        // Force a halfway case in the final delta add. With gradual underflow the
+        // two sums are 1 and 4 units of the least positive float. Multiplying
+        // the latter by 1/8 rounds to zero before a separate add, but a fused
+        // add rounds 1.5 units to 2. Let the linked ggml dot choose the form.
+        block_iq1_m weight{};
+        weight.qs[0] = 14;         // grid entry starts with 1, 0
+        weight.scales[1] = 0x10;   // FP16 scale 0x0001, unit group multipliers
+        block_q8_K act{};
+        act.d = 0x1p-125f;
+        act.qs[0] = 1;
+        act.qs[1] = 3;
+        act.bsums[0] = 4;
+        const void* in[] = {&act};
+        float observed = 0.f, expected = 0.f;
+        float* result[] = {&observed};
+        std::memcpy(w.data(), &weight, sizeof(weight));   // reuse the rows' buffer including prefetch space
+        fn(w.data(), sizeof(weight), QK_K, in, 1, result, 0, 1);
+        dot(QK_K, &expected, 0, w.data(), 0, &act, 0, 1);
+        if (std::memcmp(&observed, &expected, sizeof(expected)) != 0) return false;
+    }
     return true;
 }
 

@@ -73,6 +73,23 @@ class BudgetMockEng:
             yield x
 
 
+class TimedBudgetMockEng(BudgetMockEng):
+    """As in StrataEngine, closing the generator drains the current call's DONE."""
+
+    def generate(self, ids, max_new, sampling, cancel):
+        resumed = ids[-1] == self.think_end_id
+        count = 0
+        try:
+            for token in super().generate(ids, max_new, sampling, cancel):
+                count += 1
+                yield token
+        finally:
+            self.last = dict(prompt_tokens=len(ids), generated=count,
+                             reused=len(ids) - 1 if resumed else 13,
+                             prompt_ms=254.8 if resumed else 127474.8,
+                             decode_ms=81.0 if resumed else 1290.6)
+
+
 class TestNemoChonkFrontend(unittest.TestCase):
     def setUp(self):
         self.tpl = ChatTemplate(TPL_PATH)
@@ -227,7 +244,7 @@ class TestNemoChonkFrontend(unittest.TestCase):
             self.assertTrue(M.nemochonk_has_mtp(cfg_inline))
             self.assertTrue(M.nemochonk_pictures(cfg_inline))
             cap_inline = M._choices(cfg_inline)
-            self.assertEqual(cap_inline["draft"], ["auto", "mtp", "none"])
+            self.assertEqual(cap_inline["draft"], ["auto", "mtp", "lookup", "mtp+lookup", "none"])
             self.assertTrue(cap_inline["images"])
             self.assertEqual(M.vision_files(cfg_inline), [mmproj])
 
@@ -244,7 +261,7 @@ class TestNemoChonkFrontend(unittest.TestCase):
             self.assertTrue(M.nemochonk_has_mtp(cfg_sidecar))
             self.assertFalse(M.nemochonk_pictures(cfg_sidecar))
             cap_sidecar = M._choices(cfg_sidecar)
-            self.assertEqual(cap_sidecar["draft"], ["auto", "mtp", "none"])
+            self.assertEqual(cap_sidecar["draft"], cap_inline["draft"])
             self.assertFalse(cap_sidecar["images"])
 
             # Case 3: Plain trunk without MTP
@@ -254,7 +271,12 @@ class TestNemoChonkFrontend(unittest.TestCase):
             make_tiny_gguf.write_tiny_gguf(plain, seed=0, mtp=False)
             cfg_plain = {"exe": "build/maya-nemochonk", "args": ["--serve", "--model", str(plain)]}
             self.assertFalse(M.nemochonk_has_mtp(cfg_plain))
-            self.assertEqual(M._choices(cfg_plain)["draft"], ["none"])
+            cfg_plain["installer"] = {"family": "nemochonk", "mtp": "builtin"}
+            self.assertFalse(M.nemochonk_has_mtp(cfg_plain))
+            self.assertEqual(M._choices(cfg_plain)["draft"], ["auto", "lookup", "none"])
+            for mode in ("mtp", "mtp+lookup"):
+                with self.assertRaisesRegex(ValueError, "no MTP drafter"):
+                    M.apply(cfg_plain, {"draft": mode, "parallel": 2})
 
     def test_template_direct_render_levels(self):
         msgs = [{"role": "user", "content": "hi"}]
@@ -298,6 +320,57 @@ class TestNemoChonkFrontend(unittest.TestCase):
                     self.assertEqual(eng.calls[1][0][-1], sp["[/THINK]"])
                     self.assertLessEqual(done["completion_tokens"], cap)
                     self.assertEqual(done["finish"], "stop")
+
+    def test_think_budget_usage_at_eos(self):
+        # With no loop guard, run() closes _sliced right at EOS. The continuation's
+        # cache includes the reasoning and cannot describe the original prompt.
+        sp = self.tok.special_tokens
+        eng = TimedBudgetMockEng([sp["[THINK]"]] + self.tok.encode("x" * 256), self.tok.encode("answer"),
+                                 think_end_id=sp["[/THINK]"], eos_id=sp["</s>"], max_context=262144)
+        svc = Service(eng, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+        svc.think_budget = 32768
+
+        def run(size):
+            items = list(svc.run([1] * size, True, [], 256, {"max_tokens": 256, "loop_guard": False},
+                                 cancel=threading.Event()))
+            self.assertEqual("".join(v.text for k, v in items if k == "event" and v.kind == "content"), "answer")
+            return next(v for k, v in items if k == "done")
+
+        done = run(261119)
+        self.assertEqual(len(eng.calls), 2)
+        self.assertEqual(done["finish"], "stop")
+        self.assertEqual(done["reused"], 13)
+        self.assertEqual(done["timings"]["prompt_n"], 261106)
+        self.assertEqual(done["timings"]["prompt_ms"], 127474.8)
+        self.assertEqual(done["timings"]["predicted_ms"], 1371.6)
+
+        # A direct answer on the same engine must count only its own DONE.
+        eng.think_ids = eng.answer_ids
+        direct = run(32)
+        self.assertEqual(len(eng.calls), 3)
+        self.assertEqual(direct["timings"]["prompt_n"], 19)
+        self.assertEqual(direct["timings"]["predicted_ms"], 1290.6)
+
+    def test_think_budget_usage_on_disconnect_and_exhaustion(self):
+        sp = self.tok.special_tokens
+        op, end, eos = sp["[THINK]"], sp["[/THINK]"], sp["</s>"]
+        sampling = {"_think_nc": {"open": op, "end": end, "soft": None, "hard": 2}}
+        for disconnect in (True, False):
+            with self.subTest(disconnect=disconnect):
+                eng = TimedBudgetMockEng([op, 1, 2, 3], [4, 5], think_end_id=end, eos_id=eos)
+                svc = Service(eng, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+                stream = svc._sliced([1] * 32, 16, sampling, threading.Event(), None, [True, True], {})
+                tokens = []
+                for token in stream:
+                    tokens.append(token)
+                    if disconnect and token == 4:
+                        break
+                stream.close()
+                self.assertEqual(tokens, [op, 1, 2, end, 4] + ([] if disconnect else [5, eos]))
+                self.assertEqual(eng.last["prompt_tokens"], 32)
+                self.assertEqual(eng.last["reused"], 13)
+                self.assertEqual(eng.last["generated"], 4 if disconnect else 6)
+                self.assertAlmostEqual(eng.last["decode_ms"], 1371.6)
 
     def test_think_budget_tiny_and_hard_close_no_boundary(self):
         sp = self.tok.special_tokens
@@ -510,6 +583,499 @@ class TestNemoChonkFrontend(unittest.TestCase):
             self.assertEqual(speculation_modes({"engine_kind": "nemochonk", "spec": "none"}, lookup=True), [])
             self.assertEqual(speculation_modes({"engine_kind": "nemochonk", "spec": "mtp+lookup"}, lookup=True),
                              ["MTP", "Lookup"])
+
+    def test_native_think_open_wiring_and_fallback(self):
+        from serve.server import StrataEngine
+        sp = self.tok.special_tokens
+        gen = ([sp["[THINK]"]] + self.tok.encode("step one.") + [sp["[/THINK]"]] +
+               self.tok.encode("Final answer.") + [sp["</s>"]])
+
+        class CapturingEng(MockEng):
+            def __init__(self, ids, info):
+                super().__init__(ids)
+                self.info = info
+                self.calls = []
+
+            def generate(self, ids, max_new, sampling, cancel):
+                self.calls.append(dict(sampling or {}))
+                yield from super().generate(ids, max_new, sampling, cancel)
+
+        # Engine advertising think_open=1 (int, matching StrataEngine's INFO parser) receives native keys in one call.
+        eng = CapturingEng(gen, {"engine_kind": "nemochonk", "think_open": 1, "think_soft": 1})
+        svc = Service(eng, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+        svc.think_budget = 16
+        m, t, kw = openai_to_messages({"messages": [{"role": "user", "content": "hi"}]}, nemochonk=True)
+        ids, thinking, mnew = svc.prepare(m, t, kw, 128)
+        items = list(svc.run(ids, thinking, t, mnew, {}, cancel=threading.Event()))
+        self.assertEqual(len(eng.calls), 1)
+        call = eng.calls[0]
+        self.assertNotIn("_think_nc", call)
+        self.assertEqual(call.get("_think_open"), sp["[THINK]"])
+        self.assertEqual(call.get("_think_end"), sp["[/THINK]"])
+        self.assertGreater(call.get("_think_budget", 0), 0)
+        keys = StrataEngine.sampling_keys(call)
+        self.assertIn(f"think_open={sp['[THINK]']}", keys)
+        self.assertIn(f"think_end={sp['[/THINK]']}", keys)
+        evs = [v for k, v in items if k == "event"]
+        self.assertEqual("".join(e.text for e in evs if e.kind == "content"), "Final answer.")
+
+        # Older engine without think_open=1 falls back to _think_nc.
+        eng_old = CapturingEng(gen, {"engine_kind": "nemochonk"})
+        svc_old = Service(eng_old, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+        svc_old.think_budget = 16
+        list(svc_old.run(ids, thinking, t, mnew, {}, cancel=threading.Event()))
+        self.assertIn("_think_nc", eng_old.calls[0])
+        self.assertNotIn("_think_open", eng_old.calls[0])
+
+        # _resumed_sampling adjusts _think_open cleanly across slice/resume boundaries.
+        base = {"_think_budget": 10, "_think_soft": 6, "_think_open": sp["[THINK]"], "_think_end": sp["[/THINK]"],
+                "_think_stops": [1, 2], "_engine_nc_soft": True}
+        r_before = Service._resumed_sampling(base, [1, 2])
+        self.assertEqual(r_before["_think_open"], sp["[THINK]"])
+        self.assertEqual(r_before["_think_budget"], 10)
+        self.assertTrue(r_before.get("_engine_nc_soft"))
+        r_inside = Service._resumed_sampling(base, [1, sp["[THINK]"], 4, 5, 6])
+        self.assertNotIn("_think_open", r_inside)
+        self.assertEqual(r_inside["_think_budget"], 7)
+        self.assertEqual(r_inside["_think_soft"], 3)
+        self.assertTrue(r_inside.get("_engine_nc_soft"))
+        r_closed = Service._resumed_sampling(base, [sp["[THINK]"], 4, sp["[/THINK]"], 9])
+        self.assertNotIn("_think_open", r_closed)
+        self.assertNotIn("_think_budget", r_closed)
+        self.assertNotIn("_engine_nc_soft", r_closed)
+
+        # Prompt already ending in [THINK] omits _think_open so the engine tracks think_budget immediately.
+        eng_open = CapturingEng(gen[1:], {"engine_kind": "nemochonk", "think_open": 1, "think_soft": 1})
+        svc_open = Service(eng_open, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+        svc_open.think_budget = 16
+        list(svc_open.run(ids + [sp["[THINK]"]], thinking, t, mnew, {}, cancel=threading.Event()))
+        self.assertEqual(len(eng_open.calls), 1)
+        self.assertNotIn("_think_open", eng_open.calls[0])
+        self.assertEqual(eng_open.calls[0].get("_think_end"), sp["[/THINK]"])
+        self.assertGreater(eng_open.calls[0].get("_think_budget", 0), 0)
+
+    def test_per_request_thinking_budget_and_reasoning_budget(self):
+        # Regression for #2109: per-request thinking_budget / reasoning_budget override the server budget
+        # without mutating svc.think_budget, across both _think_nc and native think_open=1 paths.
+        from serve.server import StrataEngine
+        sp = self.tok.special_tokens
+        long_think = [sp["[THINK]"]] + self.tok.encode(
+            "".join(f"Step {i}: checking cache lock {i * 7 + 3} layout. " for i in range(120))
+        )
+        answer = self.tok.encode("Final implementation.")
+
+        for field in ("thinking_budget", "reasoning_budget"):
+            with self.subTest(path="server_nc", field=field):
+                eng = BudgetMockEng(long_think, answer, think_end_id=sp["[/THINK]"], eos_id=sp["</s>"])
+                svc = Service(eng, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+                svc.think_budget = 32768
+                req = {"messages": [{"role": "user", "content": "LRU cache"}],
+                       "reasoning_effort": "max", field: 256, "max_tokens": 3072}
+                svc.check_request(req)
+                m, t, kw = openai_to_messages(req, nemochonk=True)
+                ids, thinking, mnew = svc.prepare(m, t, kw, 3072)
+                items = list(svc.run(ids, thinking, t, mnew, req, cancel=threading.Event()))
+                evs = [v for k, v in items if k == "event"]
+                reasoning = "".join(e.text for e in evs if e.kind == "reasoning")
+                content = "".join(e.text for e in evs if e.kind == "content")
+                self.assertEqual(content, "Final implementation.")
+                self.assertTrue(reasoning.rstrip().endswith("."))
+                # Soft budget was 256 (not 2303): reasoning closes near 256 tokens, well below 2303.
+                self.assertGreaterEqual(len(self.tok.encode(reasoning)), 256)
+                self.assertLess(len(self.tok.encode(reasoning)), 400)
+                self.assertEqual(len(eng.calls), 2)
+                self.assertEqual(eng.calls[0][2]["_think_nc"]["soft"], 256)
+                self.assertEqual(eng.calls[0][2]["_think_nc"]["hard"], 768)
+                self.assertEqual(svc.think_budget, 32768)
+
+        # Native think_open=1 engine receives think_soft=256 think_budget=768 (not 2303)
+        class CapturingEng(MockEng):
+            def __init__(self, ids):
+                super().__init__(ids)
+                self.info = {"engine_kind": "nemochonk", "think_open": 1, "think_soft": 1}
+                self.calls = []
+
+            def generate(self, ids, max_new, sampling, cancel):
+                self.calls.append(dict(sampling or {}))
+                yield from super().generate(ids, max_new, sampling, cancel)
+
+        class TokWithVocab(NemoTok):
+            tokens = [bytes([i]).decode("latin-1") for i in range(256)] + list(NemoTok.SPECIALS)
+
+        tok_vocab = TokWithVocab()
+        for field in ("thinking_budget", "reasoning_budget"):
+            with self.subTest(path="native_think_open", field=field):
+                eng = CapturingEng([sp["[THINK]"]] + tok_vocab.encode("ok.") + [sp["[/THINK]"]] + answer + [sp["</s>"]])
+                svc = Service(eng, tok_vocab, self.tpl, model_name="nemochonk-nano-95b")
+                svc.think_budget = 32768
+                req = {"messages": [{"role": "user", "content": "LRU cache"}],
+                       "reasoning_effort": "max", field: 256, "max_tokens": 3072}
+                svc.check_request(req)
+                m, t, kw = openai_to_messages(req, nemochonk=True)
+                ids, thinking, mnew = svc.prepare(m, t, kw, 3072)
+                list(svc.run(ids, thinking, t, mnew, req, cancel=threading.Event()))
+                self.assertEqual(eng.calls[0]["_think_soft"], 256)
+                self.assertEqual(eng.calls[0]["_think_budget"], 768)
+                keys = StrataEngine.sampling_keys(eng.calls[0])
+                self.assertIn("think_soft=256", keys)
+                self.assertIn("think_budget=768", keys)
+                self.assertEqual(svc.think_budget, 32768)
+
+    def test_per_request_budget_uncapped_zero_and_answer_reserve(self):
+        sp = self.tok.special_tokens
+        long_think = [sp["[THINK]"]] + self.tok.encode(
+            "".join(f"Step {i}: checking component {i * 7 + 3} layout. " for i in range(120))
+        )
+        answer = self.tok.encode("Done.")
+
+        # 1. Explicit per-request thinking_budget applies even when max_tokens is omitted (uncapped request)
+        eng1 = BudgetMockEng(long_think, answer, think_end_id=sp["[/THINK]"], eos_id=sp["</s>"])
+        svc1 = Service(eng1, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+        svc1.think_budget = 32768
+        req1 = {"messages": [{"role": "user", "content": "hi"}], "thinking_budget": 256}
+        svc1.check_request(req1)
+        m, t, kw = openai_to_messages(req1, nemochonk=True)
+        ids, thinking, mnew = svc1.prepare(m, t, kw, None)
+        items1 = list(svc1.run(ids, thinking, t, mnew, req1, cancel=threading.Event()))
+        self.assertEqual(len(eng1.calls), 2)
+        self.assertEqual(eng1.calls[0][2]["_think_nc"]["soft"], 256)
+        self.assertEqual("".join(v.text for k, v in items1 if k == "event" and v.kind == "content"), "Done.")
+
+        # 2. Explicit thinking_budget=0 disables the budget for that request even when capped and server budget > 0
+        full = long_think[:120] + [sp["[/THINK]"]] + answer
+        eng2 = BudgetMockEng(full, self.tok.encode("WRONG"), think_end_id=sp["[/THINK]"], eos_id=sp["</s>"])
+        svc2 = Service(eng2, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+        svc2.think_budget = 32768
+        req2 = {"messages": [{"role": "user", "content": "hi"}], "thinking_budget": 0, "max_tokens": 3072}
+        svc2.check_request(req2)
+        ids2, thinking2, mnew2 = svc2.prepare(m, t, kw, 3072)
+        items2 = list(svc2.run(ids2, thinking2, t, mnew2, req2, cancel=threading.Event()))
+        self.assertEqual(len(eng2.calls), 1)
+        self.assertNotIn("_think_nc", eng2.calls[0][2])
+        self.assertEqual("".join(v.text for k, v in items2 if k == "event" and v.kind == "content"), "Done.")
+
+        # 3. Explicit answer_reserve controls the reserved tail within max_tokens
+        eng3 = BudgetMockEng(long_think, answer, think_end_id=sp["[/THINK]"], eos_id=sp["</s>"])
+        svc3 = Service(eng3, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+        svc3.think_budget = 32768
+        req3 = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 3072, "answer_reserve": 1024}
+        svc3.check_request(req3)
+        list(svc3.run(ids2, thinking2, t, mnew2, req3, cancel=threading.Event()))
+        self.assertEqual(eng3.calls[0][2]["_think_nc"]["soft"], 2047)
+        self.assertEqual(eng3.calls[0][2]["_think_nc"]["hard"], 2559)
+
+        # 4. answer_reserve works even when server think_budget is 0
+        eng4 = BudgetMockEng(long_think, answer, think_end_id=sp["[/THINK]"], eos_id=sp["</s>"])
+        svc4 = Service(eng4, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+        svc4.think_budget = 0
+        req4 = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 8192, "answer_reserve": 2048}
+        svc4.check_request(req4)
+        ids4, thinking4, mnew4 = svc4.prepare(m, t, kw, 8192)
+        list(svc4.run(ids4, thinking4, t, mnew4, req4, cancel=threading.Event()))
+        self.assertEqual(eng4.calls[0][2]["_think_nc"]["soft"], 6143)
+
+        # 5. answer_reserve=0 lets explicit thinking_budget exceed the default 1/4 reserve cap
+        eng5 = BudgetMockEng(long_think, answer, think_end_id=sp["[/THINK]"], eos_id=sp["</s>"])
+        svc5 = Service(eng5, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+        svc5.think_budget = 32768
+        req5 = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 3072,
+                "thinking_budget": 2500, "answer_reserve": 0}
+        svc5.check_request(req5)
+        list(svc5.run(ids2, thinking2, t, mnew2, req5, cancel=threading.Event()))
+        self.assertEqual(eng5.calls[0][2]["_think_nc"]["soft"], 2500)
+
+        # 6. GLM-5.3 think_budget_max must not raise an explicit per-request thinking_budget
+        eng6 = BudgetMockEng(long_think, answer, think_end_id=sp["[/THINK]"], eos_id=sp["</s>"])
+        svc6 = Service(eng6, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+        svc6.think_budget = 32768
+        svc6.think_budget_max = 65536
+        req6 = {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "max",
+                "thinking_budget": 256, "max_tokens": 3072}
+        svc6.check_request(req6)
+        list(svc6.run(ids2, thinking2, t, mnew2, req6, cancel=threading.Event()))
+        self.assertEqual(eng6.calls[0][2]["_think_nc"]["soft"], 256)
+
+    def test_per_request_budget_http_chat_and_responses(self):
+        # End-to-end HTTP test mirroring #2109: control gets 2303, thinking_budget/reasoning_budget=256 get 256,
+        # server /api/thinking-budget stays 32768, invalid budget returns HTTP 400.
+        import urllib.error
+        import urllib.request
+        from serve.server import serve
+        sp = self.tok.special_tokens
+        long_think = [sp["[THINK]"]] + self.tok.encode(
+            "".join(f"Step {i}: checking cache lock {i * 7 + 3} layout. " for i in range(120))
+        )
+        answer = self.tok.encode("LRU answer.")
+        eng = BudgetMockEng(long_think, answer, think_end_id=sp["[/THINK]"], eos_id=sp["</s>"])
+        svc = Service(eng, self.tok, self.tpl, model_name="mistral-5-nano-maya-l-128k")
+        svc.think_budget = 32768
+        httpd = serve(svc, port=0)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        def req_json(path, payload=None):
+            data = None if payload is None else json.dumps(payload).encode("utf-8")
+            r = urllib.request.Request(
+                base + path, data=data,
+                headers={"Content-Type": "application/json"} if data is not None else {},
+            )
+            try:
+                with urllib.request.urlopen(r, timeout=15) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read().decode("utf-8"))
+
+        try:
+            code, tb0 = req_json("/api/thinking-budget")
+            self.assertEqual(code, 200)
+            self.assertEqual(tb0["budget"], 32768)
+
+            base_body = {
+                "model": "mistral-5-nano-maya-l-128k",
+                "messages": [{"role": "user", "content": "Design an LRU cache."}],
+                "reasoning_effort": "max",
+                "max_tokens": 3072,
+                "stream": False,
+            }
+            for extra, expected_soft in (
+                ({}, 2303),
+                ({"thinking_budget": 256}, 256),
+                ({"reasoning_budget": 256}, 256),
+                ({"answer_reserve": 1024}, 2047),
+            ):
+                eng.calls.clear()
+                code, body = req_json("/v1/chat/completions", {**base_body, **extra})
+                self.assertEqual(code, 200, body)
+                self.assertEqual(body["choices"][0]["message"]["content"], "LRU answer.")
+                self.assertEqual(eng.calls[0][2]["_think_nc"]["soft"], expected_soft)
+
+            # /v1/responses also honors per-request thinking_budget
+            eng.calls.clear()
+            code, rbody = req_json("/v1/responses", {
+                "model": "mistral-5-nano-maya-l-128k",
+                "input": "Design an LRU cache.",
+                "max_output_tokens": 3072,
+                "thinking_budget": 256,
+            })
+            self.assertEqual(code, 200, rbody)
+            self.assertEqual(eng.calls[0][2]["_think_nc"]["soft"], 256)
+
+            # Invalid value fails fast with HTTP 400
+            code, err = req_json("/v1/chat/completions", {**base_body, "thinking_budget": -10})
+            self.assertEqual(code, 400, err)
+
+            # Server-wide budget remains untouched
+            code, tb1 = req_json("/api/thinking-budget")
+            self.assertEqual(code, 200)
+            self.assertEqual(tb1["budget"], 32768)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_per_request_budget_validation_and_responses_passthrough(self):
+        from serve.responses import normalize_request
+        svc = Service(MockEng([]), self.tok, self.tpl, model_name="nemochonk-nano-95b")
+        # Matching aliases and integral floats are accepted and normalized to int
+        ok = {"thinking_budget": 256.0, "reasoning_budget": 256, "answer_reserve": 512.0}
+        svc.check_request(ok)
+        self.assertEqual(ok["thinking_budget"], 256)
+        self.assertEqual(ok["reasoning_budget"], 256)
+        self.assertEqual(ok["answer_reserve"], 512)
+        # Invalid types, ranges, or conflicting aliases raise ValueError (HTTP 400)
+        for bad in (
+            {"thinking_budget": True},
+            {"thinking_budget": -1},
+            {"thinking_budget": 12.5},
+            {"thinking_budget": "256"},
+            {"thinking_budget": float("nan")},
+            {"thinking_budget": float("inf")},
+            {"thinking_budget": 300000},
+            {"reasoning_budget": -5},
+            {"answer_reserve": True},
+            {"answer_reserve": -1},
+            {"answer_reserve": 300000},
+            {"thinking_budget": 256, "reasoning_budget": 512},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    svc.check_request(dict(bad))
+        # Responses API accepts and forwards per-request budget and reserve fields
+        norm = normalize_request({"input": "hi", "max_output_tokens": 3072,
+                                  "thinking_budget": 256, "answer_reserve": 512})
+        self.assertEqual(norm["thinking_budget"], 256)
+        self.assertEqual(norm["answer_reserve"], 512)
+
+    def test_issue_2235_array_args_missing_brace_control_chars_and_multi_calls(self):
+        # Issue #2235: non-string values (arrays/objects/primitives) must not silently collapse to {}
+        # when the closing brace is missing at EOS, before a second [TOOL_CALLS], or when a command
+        # string inside an array contains literal control characters like newline or tab.
+        cases = [
+            (
+                "missing_closing_brace_array",
+                'I will inspect the workspace.[TOOL_CALLS]run_commands[ARGS]{"commands": ["pwd && ls -la"]\n',
+                "I will inspect the workspace.",
+                [("run_commands", {"commands": ["pwd && ls -la"]})],
+            ),
+            (
+                "literal_newline_and_tab_in_array_string",
+                'Running script.[TOOL_CALLS]run_commands[ARGS]{"commands": ["printf a\n\tprintf b"]}',
+                "Running script.",
+                [("run_commands", {"commands": ["printf a\n\tprintf b"]})],
+            ),
+            (
+                "two_calls_second_missing_brace",
+                'Checking both.[TOOL_CALLS]run_commands[ARGS]{"commands": ["pwd"]}'
+                '[TOOL_CALLS]run_commands[ARGS]{"commands": ["git status"]',
+                "Checking both.",
+                [("run_commands", {"commands": ["pwd"]}), ("run_commands", {"commands": ["git status"]})],
+            ),
+            (
+                "two_calls_first_missing_brace_before_second",
+                'Checking both.[TOOL_CALLS]run_commands[ARGS]{"commands": ["pwd"]'
+                '[TOOL_CALLS]run_commands[ARGS]{"commands": ["git status"]}',
+                "Checking both.",
+                [("run_commands", {"commands": ["pwd"]}), ("run_commands", {"commands": ["git status"]})],
+            ),
+            (
+                "primitive_missing_closing_brace_at_eof",
+                'Counting.[TOOL_CALLS]step[ARGS]{"n": 42',
+                "Counting.",
+                [("step", {"n": 42})],
+            ),
+            (
+                "legitimate_empty_args_call",
+                'Done.[TOOL_CALLS]submit_and_exit[ARGS]{}',
+                "Done.",
+                [("submit_and_exit", {})],
+            ),
+        ]
+        for label, stream, exp_content, exp_calls in cases:
+            for chunk in (1, 3, 11, len(stream)):
+                with self.subTest(case=label, chunk=chunk):
+                    p = OutputParser(thinking=False, nemochonk=True, stream_tools=True)
+                    evs = []
+                    for i in range(0, len(stream), chunk):
+                        evs.extend(p.feed(stream[i:i + chunk]))
+                    evs.extend(p.finish())
+                    self.assertEqual("".join(e.text for e in evs if e.kind == "content"), exp_content)
+                    self.assertEqual([(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"], exp_calls)
+
+    def test_issue_2235_broken_call_never_fabricates_empty_arguments(self):
+        # A truncated or syntactically broken call before any value parses must fall back to text,
+        # never emit a silent ToolCall with arguments={}.
+        for bad in (
+            'Let me run it.[TOOL_CALLS]run_commands[ARGS]{"commands": ["unterminated',
+            'Let me run it.[TOOL_CALLS]run_commands[ARGS]{"commands" ["pwd"]}',
+        ):
+            for chunk in (1, 5, len(bad)):
+                with self.subTest(bad=bad, chunk=chunk):
+                    p = OutputParser(thinking=False, nemochonk=True, stream_tools=True)
+                    evs = []
+                    for i in range(0, len(bad), chunk):
+                        evs.extend(p.feed(bad[i:i + chunk]))
+                    evs.extend(p.finish())
+                    self.assertEqual([e for e in evs if e.kind == "tool_call"], [])
+                    self.assertIn("run_commands", "".join(e.text for e in evs if e.kind == "content"))
+
+    def test_issue_2235_openai_and_anthropic_streams_preserve_arguments(self):
+        from serve.server import anthropic_events, openai_chunks
+        sp = self.tok.special_tokens
+        gen = (
+            [sp["[THINK]"]] + self.tok.encode("Plan: run pwd and echo") + [sp["[/THINK]"]] +
+            self.tok.encode("Running commands now.") +
+            [sp["[TOOL_CALLS]"]] + self.tok.encode("run_commands") + [sp["[ARGS]"]] +
+            self.tok.encode('{"commands": ["pwd\nls"]') +
+            [sp["</s>"]]
+        )
+        svc = Service(MockEng(gen), self.tok, self.tpl, model_name="nemochonk-nano-95b")
+        req = {
+            "messages": [{"role": "user", "content": "check"}],
+            "tools": [{"type": "function", "function": {
+                "name": "run_commands",
+                "parameters": {"type": "object", "properties": {"commands": {"type": "array", "items": {"type": "string"}}}},
+            }}],
+            "stream": True,
+        }
+        m, t, kw = openai_to_messages(req, nemochonk=True)
+        ids, thinking, mnew = svc.prepare(m, t, kw, 256)
+
+        # OpenAI /v1/chat/completions stream
+        chunks = [c for c in openai_chunks(svc, req, ids, thinking, t, mnew, threading.Event()) if c is not None]
+        arg_parts = []
+        names = []
+        for c in chunks:
+            for tc in (c["choices"][0]["delta"].get("tool_calls") or []):
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    names.append(fn["name"])
+                if "arguments" in fn:
+                    arg_parts.append(fn["arguments"])
+        self.assertEqual(names, ["run_commands"])
+        self.assertEqual(json.loads("".join(arg_parts)), {"commands": ["pwd\nls"]})
+
+        # Anthropic /v1/messages stream
+        evs = [e for e in anthropic_events(svc, {"model": "nemochonk-nano-95b"}, ids, thinking, t, mnew, threading.Event())
+               if e is not None]
+        json_parts = [e[1]["delta"]["partial_json"] for e in evs
+                      if e[0] == "content_block_delta" and e[1]["delta"].get("type") == "input_json_delta"]
+        tool_starts = [e[1]["content_block"]["name"] for e in evs
+                       if e[0] == "content_block_start" and e[1]["content_block"].get("type") == "tool_use"]
+        self.assertEqual(tool_starts, ["run_commands"])
+        self.assertEqual(json.loads("".join(json_parts)), {"commands": ["pwd\nls"]})
+
+    def test_issue_2290_malformed_call_preserves_sibling_valid_calls(self):
+        # Issue #2290: a malformed JSON argument (e.g. a stray key inside an array) in one [TOOL_CALLS]
+        # must not swallow subsequent valid [TOOL_CALLS] in the same turn.
+        stream = (
+            "I will inspect the parser."
+            '[TOOL_CALLS]run_commands[ARGS]{"commands": ["pwd", "description": "Inspect layout"]}'
+            '[TOOL_CALLS]read_files[ARGS]{"files": [{"path": "src/a.py"}, {"path": "src/b.py"}]}'
+            '[TOOL_CALLS]run_commands[ARGS]{"commands": ["git status"]}'
+        )
+        expected_calls = [
+            ("read_files", {"files": [{"path": "src/a.py"}, {"path": "src/b.py"}]}),
+            ("run_commands", {"commands": ["git status"]}),
+        ]
+        for chunk in (1, 3, 17, len(stream)):
+            with self.subTest(chunk=chunk):
+                p = OutputParser(thinking=False, nemochonk=True, stream_tools=True)
+                evs = []
+                for i in range(0, len(stream), chunk):
+                    evs.extend(p.feed(stream[i:i + chunk]))
+                evs.extend(p.finish())
+                self.assertEqual([(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"],
+                                 expected_calls)
+                content = "".join(e.text for e in evs if e.kind == "content")
+                self.assertIn("I will inspect the parser.", content)
+                self.assertIn("run_commands", content)
+                self.assertNotIn("read_files", content)
+
+        # Truncated string inside a broken call before a valid sibling (missing closing brace at EOF)
+        # still recovers the valid sibling at finish(), while a valid array string containing literal
+        # "[TOOL_CALLS]" stays intact across single-char streaming.
+        trunc = (
+            '[TOOL_CALLS]run_commands[ARGS]{"commands": ["unterminated'
+            '[TOOL_CALLS]read_files[ARGS]{"files": [{"path": "src/a.py"}]'
+        )
+        for chunk in (1, 7, len(trunc)):
+            with self.subTest(case="trunc", chunk=chunk):
+                p = OutputParser(thinking=False, nemochonk=True, stream_tools=True)
+                evs = []
+                for i in range(0, len(trunc), chunk):
+                    evs.extend(p.feed(trunc[i:i + chunk]))
+                evs.extend(p.finish())
+                self.assertEqual([(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"],
+                                 [("read_files", {"files": [{"path": "src/a.py"}]})])
+
+        quoted = '[TOOL_CALLS]run_commands[ARGS]{"commands": ["echo [TOOL_CALLS]"]}'
+        for chunk in (1, 5, len(quoted)):
+            with self.subTest(case="quoted", chunk=chunk):
+                p = OutputParser(thinking=False, nemochonk=True, stream_tools=True)
+                evs = []
+                for i in range(0, len(quoted), chunk):
+                    evs.extend(p.feed(quoted[i:i + chunk]))
+                evs.extend(p.finish())
+                self.assertEqual([(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"],
+                                 [("run_commands", {"commands": ["echo [TOOL_CALLS]"]})])
 
 
 if __name__ == "__main__":

@@ -10,12 +10,16 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
 #include <immintrin.h>
@@ -406,13 +410,13 @@ rgb_image vision_resize_area(const rgb_image & src, int32_t dst_w, int32_t dst_h
 }
 
 std::vector<mmi1_picture> vision_parse_mmi1(const uint8_t * data, size_t n_bytes) {
-    constexpr size_t   kMaxMmi1Bytes  = 256ull << 20;
-    constexpr int32_t  kMaxMmi1Pics   = 64;
+    constexpr size_t   kMaxMmi1Bytes  = 1024ull << 20;
+    constexpr int32_t  kMaxMmi1Pics   = 1024;
     constexpr int32_t  kMaxMmi1Side   = 16384;
     constexpr uint64_t kMaxMmi1Pixels = 64ull * 1024ull * 1024ull;
     if (!data || n_bytes < 8) { throw error("MMI1: file is too small"); }
     if (n_bytes > kMaxMmi1Bytes) {
-        throw error("MMI1: file exceeds 256 MiB limit");
+        throw error("MMI1: file exceeds 1024 MiB limit");
     }
     if (std::memcmp(data, "MMI1", 4) != 0) { throw error("MMI1: bad magic (expected MMI1)"); }
     const int32_t count = read_le<int32_t>(data + 4);
@@ -450,13 +454,13 @@ std::vector<mmi1_picture> vision_parse_mmi1(const uint8_t * data, size_t n_bytes
 }
 
 std::vector<mmi1_picture> vision_read_mmi1(const std::string & path) {
-    constexpr std::streamoff kMaxMmi1Bytes = (std::streamoff) (256ull << 20);
+    constexpr std::streamoff kMaxMmi1Bytes = (std::streamoff) (1024ull << 20);
     std::ifstream in(std::filesystem::u8path(path), std::ios::binary | std::ios::ate);
     if (!in) { throw error("MMI1: cannot open '" + path + "'"); }
     const std::streamoff sz = in.tellg();
     if (sz < 0) { throw error("MMI1: cannot size '" + path + "'"); }
     if (sz > kMaxMmi1Bytes) {
-        throw error("MMI1: '" + path + "' exceeds 256 MiB limit");
+        throw error("MMI1: '" + path + "' exceeds 1024 MiB limit");
     }
     std::vector<uint8_t> buf((size_t) sz);
     in.seekg(0, std::ios::beg);
@@ -784,6 +788,335 @@ static vision_gpu_encode_fn g_vision_gpu_encode = nullptr;
 
 void vision_set_gpu_encoder(vision_gpu_encode_fn fn) {
     g_vision_gpu_encode = fn;
+}
+
+namespace {
+
+struct vision_shared_entry {
+    int    gpu_device = -1;
+    void * ptr        = nullptr;
+    size_t bytes      = 0;
+};
+
+struct vision_shared_registry {
+    std::mutex                       mu;
+    std::vector<vision_shared_entry> entries;
+};
+
+vision_shared_registry & shared_registry() {
+    static vision_shared_registry reg;
+    return reg;
+}
+
+}  // namespace
+
+void vision_set_shared_scratch(int gpu_device, void * ptr, size_t bytes) {
+    auto & reg = shared_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    reg.entries.erase(
+        std::remove_if(reg.entries.begin(), reg.entries.end(),
+                       [gpu_device](const vision_shared_entry & e) { return e.gpu_device == gpu_device; }),
+        reg.entries.end());
+    if (gpu_device >= 0 && ptr != nullptr && bytes > 0) {
+        reg.entries.push_back(vision_shared_entry{gpu_device, ptr, bytes});
+    }
+}
+
+void vision_clear_shared_scratch(int gpu_device, const void * expected_ptr) {
+    auto & reg = shared_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    reg.entries.erase(
+        std::remove_if(reg.entries.begin(), reg.entries.end(),
+                       [gpu_device, expected_ptr](const vision_shared_entry & e) {
+                           return e.gpu_device == gpu_device &&
+                                  (expected_ptr == nullptr || e.ptr == expected_ptr);
+                       }),
+        reg.entries.end());
+}
+
+bool vision_get_shared_scratch(int gpu_device, void *& ptr, size_t & bytes) {
+    auto & reg = shared_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    for (const auto & e : reg.entries) {
+        if (e.gpu_device == gpu_device && e.ptr != nullptr && e.bytes > 0) {
+            ptr   = e.ptr;
+            bytes = e.bytes;
+            return true;
+        }
+    }
+    ptr   = nullptr;
+    bytes = 0;
+    return false;
+}
+
+namespace {
+
+struct vision_lender_slot {
+    uint64_t           token      = 0;
+    int                gpu_device = -1;
+    vision_vram_lender lender;
+    bool               clearing   = false;
+    bool               retired    = false;
+    int                in_flight  = 0;
+};
+
+struct vision_lender_registry {
+    std::mutex                                                      mu;
+    std::condition_variable                                         cv;
+    uint64_t                                                        next_token = 1;
+    std::unordered_map<int, std::shared_ptr<vision_lender_slot>>    active;
+    std::unordered_map<uint64_t, std::shared_ptr<vision_lender_slot>> by_token;
+    std::unordered_set<int>                                         active_leases;
+};
+
+vision_lender_registry & lender_registry() {
+    static vision_lender_registry reg;
+    return reg;
+}
+
+}  // namespace
+
+uint64_t vision_set_vram_lender(int gpu_device, vision_vram_lender lender) {
+    auto & reg = lender_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    if (gpu_device < 0 || !lender.borrow || !lender.release) {
+        if (gpu_device >= 0) {
+            auto it = reg.active.find(gpu_device);
+            if (it != reg.active.end()) {
+                it->second->retired = true;
+                reg.active.erase(it);
+            }
+        }
+        return 0;
+    }
+    auto old_it = reg.active.find(gpu_device);
+    if (old_it != reg.active.end()) {
+        old_it->second->retired = true;
+        reg.active.erase(old_it);
+    }
+    uint64_t token = reg.next_token++;
+    if (token == 0) {
+        token = reg.next_token++;
+    }
+    auto slot        = std::make_shared<vision_lender_slot>();
+    slot->token      = token;
+    slot->gpu_device = gpu_device;
+    slot->lender     = std::move(lender);
+    reg.active[gpu_device] = slot;
+    reg.by_token[token]    = slot;
+    return token;
+}
+
+void vision_clear_vram_lender(int gpu_device, uint64_t owner_token) {
+    auto & reg = lender_registry();
+    std::unique_lock<std::mutex> lk(reg.mu);
+    std::shared_ptr<vision_lender_slot> slot;
+    if (owner_token != 0) {
+        auto act_it = reg.active.find(gpu_device);
+        if (act_it != reg.active.end() && act_it->second->token == owner_token) {
+            reg.active.erase(act_it);
+        }
+        auto tok_it = reg.by_token.find(owner_token);
+        if (tok_it != reg.by_token.end()) {
+            slot = tok_it->second;
+            slot->clearing = true;
+            reg.cv.wait(lk, [&]() { return slot->in_flight == 0; });
+            reg.by_token.erase(owner_token);
+        }
+        return;
+    }
+    auto act_it = reg.active.find(gpu_device);
+    if (act_it != reg.active.end()) {
+        reg.active.erase(act_it);
+    }
+    std::vector<std::shared_ptr<vision_lender_slot>> matching;
+    for (const auto & kv : reg.by_token) {
+        if (kv.second && kv.second->gpu_device == gpu_device) {
+            matching.push_back(kv.second);
+        }
+    }
+    for (const auto & s : matching) {
+        s->clearing = true;
+    }
+    for (const auto & s : matching) {
+        reg.cv.wait(lk, [&]() { return s->in_flight == 0; });
+        reg.by_token.erase(s->token);
+    }
+}
+
+bool vision_get_vram_lender(int gpu_device, vision_vram_lender & out) {
+    auto & reg = lender_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    auto it = reg.active.find(gpu_device);
+    if (it != reg.active.end() && !it->second->clearing && !it->second->retired &&
+        it->second->lender.borrow && it->second->lender.release) {
+        out = it->second->lender;
+        return true;
+    }
+    out = {};
+    return false;
+}
+
+vision_vram_lease::vision_vram_lease(vision_vram_lease && other) noexcept
+    : gpu_device_(other.gpu_device_),
+      lease_ctx_(other.lease_ctx_),
+      slot_guard_(std::move(other.slot_guard_)),
+      active_(other.active_) {
+    other.gpu_device_ = -1;
+    other.lease_ctx_  = nullptr;
+    other.slot_guard_.reset();
+    other.active_     = false;
+}
+
+vision_vram_lease & vision_vram_lease::operator=(vision_vram_lease && other) noexcept {
+    if (this != &other) {
+        release();
+        gpu_device_       = other.gpu_device_;
+        lease_ctx_        = other.lease_ctx_;
+        slot_guard_       = std::move(other.slot_guard_);
+        active_           = other.active_;
+        other.gpu_device_ = -1;
+        other.lease_ctx_  = nullptr;
+        other.slot_guard_.reset();
+        other.active_     = false;
+    }
+    return *this;
+}
+
+bool vision_vram_lease::acquire(int gpu_device, size_t need_bytes) {
+    if (active_) {
+        release();
+    }
+    if (gpu_device < 0 || need_bytes == 0u) {
+        return false;
+    }
+    auto & reg = lender_registry();
+    std::shared_ptr<vision_lender_slot> slot;
+    {
+        std::lock_guard<std::mutex> lk(reg.mu);
+        if (reg.active_leases.count(gpu_device) != 0u) {
+            return false;
+        }
+        auto it = reg.active.find(gpu_device);
+        if (it == reg.active.end() || it->second->clearing || it->second->retired ||
+            !it->second->lender.borrow || !it->second->lender.release) {
+            return false;
+        }
+        slot = it->second;
+        ++slot->in_flight;
+        reg.active_leases.insert(gpu_device);
+    }
+
+    void * ctx = nullptr;
+    bool   ok  = false;
+    try {
+        ok = slot->lender.borrow(need_bytes, ctx);
+    } catch (...) {
+        ok = false;
+    }
+    if (!ok) {
+        std::lock_guard<std::mutex> lk(reg.mu);
+        reg.active_leases.erase(gpu_device);
+        --slot->in_flight;
+        reg.cv.notify_all();
+        return false;
+    }
+    gpu_device_ = gpu_device;
+    lease_ctx_  = ctx;
+    slot_guard_ = std::move(slot);
+    active_     = true;
+    return true;
+}
+
+void vision_vram_lease::release() noexcept {
+    if (!active_) {
+        return;
+    }
+    active_          = false;
+    void * ctx       = lease_ctx_;
+    const int dev    = gpu_device_;
+    lease_ctx_       = nullptr;
+    gpu_device_      = -1;
+    std::shared_ptr<vision_lender_slot> slot =
+        std::static_pointer_cast<vision_lender_slot>(std::move(slot_guard_));
+    slot_guard_.reset();
+    if (slot) {
+        try {
+            if (slot->lender.release) {
+                slot->lender.release(ctx);
+            }
+        } catch (...) {
+        }
+        auto & reg = lender_registry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        reg.active_leases.erase(dev);
+        if (slot->in_flight > 0) {
+            --slot->in_flight;
+        }
+        reg.cv.notify_all();
+    }
+}
+
+size_t vision_lend_target_bytes(size_t need_bytes, size_t margin_bytes) {
+    if (need_bytes == 0u) {
+        return 0u;
+    }
+    const size_t max_sz = std::numeric_limits<size_t>::max();
+    if (need_bytes > max_sz - margin_bytes) {
+        return max_sz;
+    }
+    return need_bytes + margin_bytes;
+}
+
+std::vector<size_t> vision_select_lend_candidates(const std::vector<vision_lend_candidate> & candidates,
+                                                  size_t need_bytes,
+                                                  size_t margin_bytes,
+                                                  size_t * out_selected_bytes) {
+    if (out_selected_bytes) {
+        *out_selected_bytes = 0u;
+    }
+    if (need_bytes == 0u || candidates.empty()) {
+        return {};
+    }
+    const size_t target = vision_lend_target_bytes(need_bytes, margin_bytes);
+    std::vector<size_t> order;
+    order.reserve(candidates.size());
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        if (candidates[i].bytes > 0u) {
+            order.push_back(i);
+        }
+    }
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        const auto & ca = candidates[a];
+        const auto & cb = candidates[b];
+        if (ca.is_full != cb.is_full) { return !ca.is_full; }
+        if (ca.hits != cb.hits)       { return ca.hits < cb.hits; }
+        if (ca.bytes != cb.bytes)     { return ca.bytes > cb.bytes; }
+        return ca.layer_index < cb.layer_index;
+    });
+    std::vector<size_t> picked;
+    size_t freed = 0u;
+    for (size_t idx : order) {
+        picked.push_back(idx);
+        const size_t add = candidates[idx].bytes;
+        if (freed > std::numeric_limits<size_t>::max() - add) {
+            freed = std::numeric_limits<size_t>::max();
+        } else {
+            freed += add;
+        }
+        if (freed >= target) {
+            break;
+        }
+    }
+    // Refuse plans whose total reclaimable bytes fall short of the actual deficit.
+    // The extra safety margin is preferred when available, not a hard floor above need_bytes.
+    if (freed < need_bytes) {
+        return {};
+    }
+    if (out_selected_bytes) {
+        *out_selected_bytes = freed;
+    }
+    return picked;
 }
 
 vision_output vision_tower::encode_chw_cpu(const float * chw, int32_t width, int32_t height, int32_t p0,

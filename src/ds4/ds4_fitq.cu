@@ -9,11 +9,11 @@
 //   - Portable __dp4a fallback for pre-sm_80 devices
 //   - FITQ int8row & packedrow_t4 Engram table GPU dequantizers
 #include "ds4_fitq.cuh"
+#include "ds4_numerics.cuh"
 #if !defined(MAYA_DS4_FITQ_STANDALONE)
 #include "ds4_pdl.cuh"
 #endif
 
-#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
 #include <algorithm>
@@ -1713,6 +1713,16 @@ __global__ void fitq_fwht_rows_kernel(float* __restrict__ w, int N, int K, int r
     }
 }
 
+__device__ __forceinline__ uint16_t fitq_row_bits(float v, bool bf16) {
+    if (!bf16) return __half_as_ushort(__float2half(v));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __bfloat16_as_ushort(__float2bfloat16(v));
+#else
+    // CUDA 12.0 only declares __bfloat16_as_ushort for sm_80 and up.
+    return bf16_rn(v);
+#endif
+}
+
 // Coalesced 2D-tiled [blk x 32] column FWHT + FP16/BF16 cast (32x better DRAM coalescing than 1-col-per-CTA!)
 // Grid: ((K + 31) / 32, N / blk, 1), Block: (32, 4, 1) = 128 threads.
 __global__ void fitq_fwht_cols_cast_kernel(const float* __restrict__ w, int N, int K, int rot_out,
@@ -1729,8 +1739,7 @@ __global__ void fitq_fwht_cols_cast_kernel(const float* __restrict__ w, int N, i
     if (rot_out <= 1) {
         if (ty == 0 && col < K) {
             const float v = w[(size_t) r0 * (size_t) K + col];
-            dst[(size_t) r0 * (size_t) K + col] = bf16 ? __bfloat16_as_ushort(__float2bfloat16(v))
-                                                       : __half_as_ushort(__float2half(v));
+            dst[(size_t) r0 * (size_t) K + col] = fitq_row_bits(v, bf16);
         }
         return;
     }
@@ -1758,8 +1767,7 @@ __global__ void fitq_fwht_cols_cast_kernel(const float* __restrict__ w, int N, i
                 const int b = out_bit_off + r0 + r;
                 if ((__ldg(out_signs + (b >> 5)) >> (b & 31)) & 1u) v = -v;
             }
-            dst[(size_t) (r0 + r) * (size_t) K + col] = bf16 ? __bfloat16_as_ushort(__float2bfloat16(v))
-                                                             : __half_as_ushort(__float2half(v));
+            dst[(size_t) (r0 + r) * (size_t) K + col] = fitq_row_bits(v, bf16);
         }
     }
 }
@@ -2385,10 +2393,20 @@ __global__ void fitq_wait_kernel(const unsigned* __restrict__ wait_ptr, unsigned
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         while (true) {
             unsigned v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
             asm volatile("ld.global.acquire.sys.b32 %0, [%1];" : "=r"(v) : "l"(wait_ptr));
+#else
+            // Pascal (sm_6x): ld.acquire needs sm_70+; volatile sysmem read + fence after the spin
+            v = *(volatile const unsigned*) wait_ptr;
+#endif
             if (v == wait_val) break;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
             __nanosleep(100);
+#endif
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+        __threadfence_system();
+#endif
         fitq_pdl_trigger();
     }
 }
@@ -3941,7 +3959,14 @@ __global__ void fitq_engram_packedrow_t4_kernel(const uint8_t* __restrict__ raw,
     }
 }
 
-// Dispatch macros for all 8 FITQ codes (-1..6)
+// A code id with no CUDA kernel reaching a launch: packs with unknown code ids are refused when they are loaded
+// (FitqPackIndex::load), so this is a caller's bug; stop rather than run the streams as another code.
+[[noreturn]] inline void fitq_bad_code(int code, const char* where) {
+    std::fprintf(stderr, "ds4_fitq: %s: FITQ code id %d has no CUDA kernel\n", where, code);
+    std::abort();
+}
+
+// Dispatch macros for the 8 FITQ 1.0 codes (-1..6) the CUDA kernels cover
 #define DISPATCH_FITQ_CODE(CODE_EXPR, FN, ...) \
     switch (CODE_EXPR) { \
         case -1: FN<-1>(__VA_ARGS__); break; \
@@ -3951,7 +3976,8 @@ __global__ void fitq_engram_packedrow_t4_kernel(const uint8_t* __restrict__ raw,
         case 3:  FN<3>(__VA_ARGS__); break;  \
         case 4:  FN<4>(__VA_ARGS__); break;  \
         case 5:  FN<5>(__VA_ARGS__); break;  \
-        default: FN<6>(__VA_ARGS__); break;  \
+        case 6:  FN<6>(__VA_ARGS__); break;  \
+        default: fitq_bad_code((int) (CODE_EXPR), #FN); \
     }
 
 template <int8_t Code>

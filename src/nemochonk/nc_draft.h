@@ -57,7 +57,9 @@
 #include "nc_backend.h"
 #include "nc_sampler.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -65,6 +67,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -90,6 +93,9 @@ struct draft_params {
     bool    min_p_explicit      = false;
     bool    lookup_min_explicit = false;
     bool    adaptive            = true;
+    // Opt-in progressive sampled MTP confidence schedule (MAYA_NC_DRAFT_PROG_CONF=1): off by default,
+    // and never overrides explicit min_p or repeatable mode.
+    bool    progressive_conf    = false;
 
     bool on() const { return window > 1 && (mtp || lookup); }
 };
@@ -115,9 +121,26 @@ struct draft_query {
     // A request with a sample (temperature above 0): the drafter draws each draft from the head's own row through
     // this sampler (a copy of the request's, so the same settings and history; its distribution is the draft's q)
     // instead of proposing the head's top token, and draws from this generator. Null: a point-mass draft.
-    sampler * q_smp = nullptr;
-    rng256 *  rng   = nullptr;
+    sampler * q_smp            = nullptr;
+    rng256 *  rng              = nullptr;
+    bool      progressive_conf = false;  // opt-in step-dependent sampled MTP confidence schedule
 };
+
+// Effective per-step confidence threshold for sampled MTP drafting.
+// Honours p_min verbatim unless progressive_conf is explicitly opted in (step 0 capped at 0.22,
+// step 1 unchanged, step >= 2 floored at 0.65).
+static inline float sampled_mtp_step_min_p(int32_t step, float p_min, bool progressive_conf) {
+    if (!progressive_conf) {
+        return p_min;
+    }
+    if (step == 0) {
+        return std::min(p_min, 0.22f);
+    }
+    if (step == 1) {
+        return p_min;
+    }
+    return std::max(p_min, 0.65f);
+}
 
 struct draft_proposal {
     std::vector<int32_t> tokens;
@@ -179,9 +202,19 @@ class mtp_drafter final : public drafter {
     const char * name() const override { return "mtp"; }
     bool         reads_sequence() const override { return true; }
     void         propose(const draft_query & q, draft_proposal & out) override;
+    // batched MTP drafting (MAYA_NC_BATCH_DRAFT=mtp): propose() in two halves around backend::draft_batch(), which
+    // runs several conversations' chains together. batch_begin() fills the chain (n_max 0: nothing for the backend,
+    // batch_end() then proposes alone); batch_end() makes the proposal from what the chain gave: propose()'s
+    // proposal from the same head rows. `out` and the query's sampler and generator must live until batch_end().
+    void         batch_begin(const draft_query & q, draft_chain & c, draft_proposal & out);
+    void         batch_end(const draft_query & q, draft_chain & c, draft_proposal & out);
 
   private:
+    void from_top(const draft_query & q, draft_proposal & out, int32_t steps);
     std::vector<float> p_;
+    int                b_mode_ = 0;  // batch_begin: 0 alone, 1 the head's top tokens, 2 drawn from the head's rows
+    bool               b_ok_ = true, b_any_ = false;
+    float              b_c_ = 1.0f;
 };
 
 // Prompt lookup over the conversation's own tokens.
@@ -194,8 +227,11 @@ class lookup_drafter final : public drafter {
     void         begin(const int32_t * prompt, size_t n) override;
     void         wrote(int32_t tok) override;
     void         propose(const draft_query & q, draft_proposal & out) override;
+    void         propose_after(const int32_t * tail, size_t n_tail, int32_t n_max,
+                               std::vector<int32_t> & ext, int32_t & match_len) const;
 
     int32_t last_match() const { return match_; }  // the suffix length the last proposal matched (0: none)
+    int64_t last_pos() const { return pos_; }      // ... and where: the earlier occurrence's last token (-1: none)
 
   private:
     struct slot {
@@ -213,6 +249,86 @@ class lookup_drafter final : public drafter {
     size_t               mask_  = 0;
     size_t               used_  = 0;
     int32_t              match_ = 0;
+    int64_t              pos_   = -1;
+};
+
+// --- the lookup through JSON escaping (MAYA_NC_LOOKUP_JSON=1) --------------------------------------------------------
+// A tool call's arguments are JSON ([ARGS]{"path": "...", "content": "..."}), so text the model copies into a string
+// argument - a file it writes back - is written escaped: a line break is the two characters \n, a quote is \". The
+// tokens of the escaped text are not the tokens of the plain text it copies (the text of a line is, the tokens
+// around every line break and quote are not), so the token lookup above loses its match at every line and needs
+// lookup_min tokens of the next one to find it again.
+//
+// json_lookup follows the written text instead. While the request writes a string inside a tool call's arguments,
+// it keeps an ANCHOR: the place in the conversation's plain text (its tokens' bytes) that the string's own text,
+// unescaped, has been following. The anchor is taken from the token lookup's match (the earlier occurrence must lie
+// before the string, and the string's last bytes must be the bytes before it) and moves on with every byte the
+// string writes that is the source's next byte; a byte that is not drops it. A round then proposes the source's next
+// bytes, escaped as JSON and cut into tokens by longest match over the vocabulary. That is not the tokenizer (no
+// pre-tokenizer, no merge ranks), and need not be: a draft only proposes, the model's own row at each position
+// decides what is written, exactly as for every other draft; a token the model would not have written ends the
+// round there. Nothing here depends on the tool, its argument names or the kind of text.
+
+// The vocabulary as bytes, and the token after which a tool call's JSON arguments follow.
+struct draft_vocab {
+    std::vector<std::string> bytes;         // per id: the token's bytes; empty: not ordinary text (a control token)
+    int32_t                  args_id = -1;  // [ARGS] (-1: the model has none: nothing is followed)
+
+    // From a GGUF's tokenizer.ggml.tokens in the byte-level alphabet (tokenizer.ggml.model "gpt2": a byte is the
+    // character GPT-2's table gives it) and tokenizer.ggml.token_type (1: ordinary text). `args_text` is the
+    // arguments token's text. False (and nothing kept) when the lists do not fit or the token is not there.
+    bool from_gguf(const std::vector<std::string> & tokens, const std::vector<int32_t> & types,
+                   const std::string & args_text);
+    // After `bytes` was filled by hand (a test): the encoder's table.
+    void index();
+    // `n` bytes cut into at most n_max tokens, the longest token first at every place; stops at a byte no token
+    // starts with. Appends to `out`.
+    void encode(const char * s, size_t n, int32_t n_max, std::vector<int32_t> & out) const;
+    size_t max_len() const { return max_len_; }
+
+  private:
+    std::unordered_map<std::string_view, int32_t> ids_;
+    size_t                                        max_len_ = 0;
+};
+
+class json_lookup {
+  public:
+    // `hist`: the conversation's tokens, kept by the caller (the prompt, then every written token)
+    json_lookup(const draft_vocab * v, const std::vector<int32_t> * hist) : v_(v), hist_(hist) {}
+    // a request starts (hist holds its prompt): a prompt that ends inside a tool call's arguments - a request that
+    // goes on from a cut answer - is followed from there
+    void begin();
+    // a token was written (hist's new last token)
+    void wrote();
+    // true while the request writes a string of a tool call's arguments
+    bool in_string() const { return on_ && in_str_ && !quit_; }
+    // The round's drafts from the anchor: at most n_max tokens into `out`; false when there is none. `lk_pos` and
+    // `lk_match` are the token lookup's match for this round (last_pos(), last_match()), from which an anchor is
+    // taken when there is none. `match` is the length the policy should take the proposal for (in tokens).
+    bool propose(int64_t lk_pos, int32_t lk_match, int32_t n_max, std::vector<int32_t> & out, int32_t & match);
+
+  private:
+    void text_to(size_t n_tokens);
+    void feed(int32_t tok, size_t index);
+    void ubyte(uint8_t b);
+
+    const draft_vocab *          v_    = nullptr;
+    const std::vector<int32_t> * hist_ = nullptr;
+    std::string                  text_;     // the bytes of hist[0 .. off_.size() - 1); a control token is one 0 byte
+    std::vector<uint64_t>        off_;      // per token: where its bytes start in text_ (one more: the end)
+    bool     on_     = false;  // after [ARGS], until the arguments close
+    bool     in_str_ = false;
+    bool     quit_   = false;  // this string's source is escaped text itself: left to the token lookup
+    int      depth_  = 0;
+    int      part_   = 0;      // 0: none; 1: after a backslash; 2..5: the hex digits of a \u still to come
+    int64_t  str_tok_ = -1;    // the token that opened the string
+    int64_t  anchor_  = -1;    // in text_: the source's next byte (-1: none)
+    int64_t  run_     = 0;     // bytes the string has followed the source
+    int      strikes_ = 0;     // anchors lost at an escape before any escape was followed
+    bool     crossed_ = false;
+    uint8_t  tail_[8] = {};    // the string's last bytes, unescaped
+    int      n_tail_  = 0;
+    std::string esc_;          // (propose: the escaped continuation)
 };
 
 // --- online cost-aware drafting policy (modeled on maya-ds4 DraftPolicy) -------------------------------------------
@@ -293,6 +409,15 @@ class draft_policy {
     double mtp_ms_ema_  = 0.0;
     double mtp_n_       = 0.0;
 
+    // Bounded MTP lockout cooldown with periodic re-probe bursts so a brief hard-entropy
+    // segment recovers quickly while genuinely unprofitable hardware backs off cleanly.
+    bool   mtp_locked_      = false;
+    double mtp_lock_until_  = 0.0;
+    int    mtp_lock_streak_ = 0;
+    int    mtp_probe_left_  = 0;
+    double mtp_probe_tok_   = 0.0;
+    double mtp_probe_ms_    = 0.0;
+
     // Conditional per-position acceptance P(pos i holds | pos 0..i-1 held).
     double pos_kept_[kOddsPos]  = {};
     double pos_tried_[kOddsPos] = {};
@@ -342,6 +467,7 @@ struct decode_setup {
     size_t                 n_prompt = 0;
     int64_t                max_new  = 1;
     int64_t                think_budget = -1;   // -1: none
+    int32_t                think_open   = -1;   // -1: open at start when think_end >= 0; >= 0: opens on this id
     int32_t                think_end    = -1;   // -1: none
     int32_t                think_also   = -1;   // another id that ends the reasoning (-1: none)
     bool                   want_lp      = false;
@@ -349,6 +475,7 @@ struct decode_setup {
     bool                   ablate       = false;  // every append projects the loaded refusal direction out
     draft_params           draft;               // (mtp is dropped when the backend has no MTP head)
     draft_policy *         policy   = nullptr;  // optional persistent policy across requests (serve_session)
+    const draft_vocab *    vocab    = nullptr;  // optional: the lookup follows JSON-escaped copies (MAYA_NC_LOOKUP_JSON)
     std::vector<drafter *> more;                // further draft sources (a trained drafter), asked before the others
     std::string            tag;                 // "" or "<rid> ": after every reply line's type
     int                    stat_every = 8;      // a STAT line after every n-th T (0: none)
@@ -394,6 +521,51 @@ class spec_decoder {
     const plan & prepare();
     void         finish(const std::vector<float> & rows);
     void         round();
+    // Optional per-round draft cap for multi-slot scheduling (-1: uncapped; ignored when window_explicit).
+    void         set_round_cap(int32_t max_drafts) { round_cap_ = max_drafts; }
+    // several conversations (--parallel): run_planned() is round()'s second half (the append of the plan
+    // prepare() made, then its finish); set_no_draft(true) makes the following prepare()s propose no drafts (a plain
+    // one-token step the caller may batch with other conversations'); add_verify_ms() counts a batched step's time.
+    void         run_planned();
+    void         set_no_draft(bool v) { no_draft_ = v; }
+    // what run_planned() would ask the backend for on a plain one-token plan: true and the sampler's
+    // top_k / top_p / min_p when it takes the compact nucleus path; finish_batched() then takes the batched step's
+    // summary when the backend gave one, else the row, exactly as run_planned() does.
+    bool         nucleus_request(int32_t & top_k, float & top_p, float & min_p) const;
+    void         finish_batched(const std::vector<float> & rows, const std::vector<top_nucleus> & nucs);
+    void         add_verify_ms(double ms) { st_.verify_ms += ms; }
+    // batched drafting (MAYA_NC_BATCH_DRAFT; several conversations' verify windows in one batched step):
+    // set_row_cap(n) holds the following plans to n inputs at most (the pending token and n - 1 drafts; 0: no cap).
+    // A plan with drafts, no carry (plan_carry() == 0) and no first positions (plan_placed()) may then be appended
+    // by the caller as a step_input with `more` (its verify_window as the plan says); finish_batched() takes its
+    // rows or summaries, one per input, and cuts the sequence back as finish() does. note_verify_ms() is
+    // add_verify_ms() that also gives the round's policy record its share of the step's time.
+    void         set_row_cap(int32_t rows) { row_cap_ = rows; }
+    const plan & planned() const { return plan_; }
+    size_t       plan_carry() const { return base_; }
+    bool         plan_placed() const { return placed_ || s_.first_pos < 0; }
+    void         note_verify_ms(double ms) {
+        st_.verify_ms += ms;
+        last_verify_ms_ = ms;
+    }
+    // prepare() in two halves, so that the caller can ask the MTP head for several conversations in one
+    // backend::draft_batch(). prepare_split() is prepare() up to the head: it returns false when the round does not
+    // ask the head (the plan is made: planned()), or true with `ask` filled for draft_batch(); prepare_join() then
+    // takes the chain back, with this round's share of the batched draft's time, and makes the plan. The two
+    // together plan what prepare() plans from the same head rows.
+    // set_mtp_ask_cap(n): the head is asked for n drafts at most (0: no cap of its own).
+    // trim_plan(k) cuts the planned round back to its first k drafts (the caller's fit of several rounds to one
+    // step's rows; 0: a round without drafts), before the plan is appended. plan_keep_p() gives, for each planned
+    // draft, the confidence that it and the drafts before it are kept (non-increasing): the head's own for its
+    // drafts, for the lookup's also what its drafts did in this request so far. plan_free(): the first drafts
+    // the request wants whatever their confidence (spec_n_min).
+    bool         prepare_split(draft_chain & ask);
+    const plan & prepare_join(draft_chain & ask, double draft_ms);
+    void         set_mtp_ask_cap(int32_t n) { mtp_ask_cap_ = n; }
+    void         trim_plan(size_t k);
+    void         plan_keep_p(std::vector<float> & out) const;
+    size_t       plan_drafts() const { return prop_.tokens.size(); }
+    size_t       plan_free() const { return std::min(prop_.tokens.size(), (size_t) std::max(0, dp_.n_min)); }
 
     // After the last round, also after a halt: brings the sequence to the prompt and everything written but the
     // last token, and frees the restore point. Not after an exception: abandon() then frees what it can.
@@ -405,6 +577,12 @@ class spec_decoder {
     int                 halt_code() const { return halt_; }
     const draft_stats & stats() const { return st_; }
     bool                drafting() const { return dp_.on(); }
+    // the lookup through JSON escaping: its rounds, drafts offered and kept (they are in stats() as the lookup's)
+    void                json_stats(uint64_t & rounds, uint64_t & offered, uint64_t & kept) const {
+        rounds  = json_rounds_;
+        offered = json_offered_;
+        kept    = json_kept_;
+    }
 
   private:
     bool   consume(const float * row, int64_t at);
@@ -430,21 +608,40 @@ class spec_decoder {
     double rate(draft_source s) const;
     void   cut(draft_proposal & p, bool trusted) const;
     void   record_round(size_t k, size_t kept);
+    // prepare()'s pieces (nc_draft.cpp) and what they hand one another
+    struct prep {
+        int32_t     hard_max = 0, n = 0;
+        bool        use_pol = false, drafting = false, ask = false, have_lk = false;
+        int         lk_take = 0;
+        draft_query qm;             // ask: what the head is asked
+        double      held_ms = 0.0;  // prepare_split: the draft time before the batched draft
+        std::chrono::steady_clock::time_point t;
+    };
+    bool         prepare_ask();
+    void         prepare_head();
+    const plan & prepare_plan();
+    prep         pq_;
+    int32_t      row_cap_     = 0;  // batched drafting: inputs of one plan at most (0: no cap)
+    int32_t      mtp_ask_cap_ = 0;  // ... and drafts the head is asked for at most (0: no cap of its own)
 
     decode_setup s_;
     draft_params dp_;
     uint32_t     n_vocab_    = 0;
     int32_t      eff_window_ = 1;
     bool         adaptive_   = false;
+    bool         no_draft_   = false;
     draft_policy   local_pol_;
     draft_policy * pol_      = nullptr;
 
     bool         done_   = false;
     const char * finish_ = "cancel";
     int          halt_   = 0;
-    int64_t      n_gen_  = 0;
-    bool         think_open_ = false;
-    int32_t      pending_    = -1;
+    int64_t      n_gen_        = 0;
+    bool         think_open_   = false;
+    bool         think_closed_ = false;
+    int64_t      think_n_      = 0;
+    int32_t      round_cap_    = -1;
+    int32_t      pending_      = -1;
     int32_t      last_tok_   = -1;
 
     std::vector<int32_t> hist_;   // the prompt and everything written
@@ -466,6 +663,10 @@ class spec_decoder {
 
     mtp_drafter                     mtp_;
     std::unique_ptr<lookup_drafter> lookup_;
+    std::unique_ptr<json_lookup>    json_;   // the lookup through JSON escaping (decode_setup::vocab)
+    std::vector<int32_t>            json_toks_;
+    uint64_t                        json_rounds_ = 0, json_offered_ = 0, json_kept_ = 0;
+    bool                            json_round_  = false;
     std::unique_ptr<sampler>        q_smp_;  // the draft's distribution q: the request's settings, a copy
     rng256                          d_rng_;  // the drafts' draws, the acceptance tests, the residuals
     std::vector<std::pair<int32_t, double>> pdist_;  // the target's distribution at the row being verified
@@ -481,6 +682,207 @@ class spec_decoder {
     std::vector<top_nucleus>        nuclei_;
     std::chrono::steady_clock::time_point t0_;
 };
+
+// --- batched drafting: fitting several rounds' drafts to one batched step ---------------------------------------------
+// What one conversation's round cost of a batched step, for its draft policy (note_verify_ms): the policy weighs a
+// round with drafts against a plain one, so it must see what its drafts add to the step and not a share of the
+// whole. A step of g conversations without drafts (rows == g) costs base(g), kept as a moving mean; a step with
+// drafts costs that and `extra` for its rows - g draft rows. A conversation with n rows is charged base / g and
+// (n - 1) draft rows of the extra. Before base(g) is known: its rows' share of the step.
+struct bd_cost {
+    static constexpr int kMax = 32;
+    double base[kMax + 1] = {};
+    bool   known[kMax + 1] = {};
+    // a step of `g` conversations and `rows` rows took `ms`
+    void observe(int g, int rows, double ms) {
+        if (g < 1 || g > kMax || rows != g || !(ms > 0.0)) {
+            return;
+        }
+        base[g]  = known[g] ? 0.8 * base[g] + 0.2 * ms : ms;
+        known[g] = true;
+    }
+    // what a conversation with n of the step's rows is charged
+    double charge(int g, int rows, double ms, int n) const {
+        if (g < 1 || rows < g || n < 1) {
+            return ms;
+        }
+        if (rows == g || g > kMax || !known[g]) {
+            return ms * (double) n / (double) rows;
+        }
+        const double b = std::min(base[g], ms);
+        return b / (double) g + (ms - b) * (double) (n - 1) / (double) (rows - g);
+    }
+};
+
+// What a batched round of a given row count takes, learned from the rounds themselves: a moving mean per row count
+// and, from two counts on, the line through them. line() gives the time of a step of `rows` rows and what one more
+// row adds; false while fewer than two row counts were seen or the fit does not rise with the rows.
+struct bd_rows_ms {
+    static constexpr int kMax = 32;
+    double ms[kMax + 1] = {};
+    bool   known[kMax + 1] = {};
+    void   observe(int rows, double t) {
+        if (rows < 1 || rows > kMax || !(t > 0.0) || !std::isfinite(t)) {
+            return;
+        }
+        ms[rows]    = known[rows] ? 0.8 * ms[rows] + 0.2 * t : t;
+        known[rows] = true;
+    }
+    bool line(int rows, double & step_ms, double & row_ms) const {
+        double n = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+        for (int r = 1; r <= kMax; ++r) {
+            if (known[r]) {
+                n += 1.0;
+                sx += r;
+                sy += ms[r];
+                sxx += (double) r * r;
+                sxy += (double) r * ms[r];
+            }
+        }
+        const double den = n * sxx - sx * sx;
+        if (n < 2.0 || !(den > 0.0)) {
+            return false;
+        }
+        const double b = (n * sxy - sx * sy) / den;
+        const double a = (sy - b * sx) / n;
+        step_ms        = a + b * (double) rows;
+        row_ms         = b;
+        return b > 0.0 && step_ms > 0.0;
+    }
+    // MAYA_NC_BATCH_FIT_CONVS=1: the same by the step's conversations. One line through every row count mixes steps
+    // of different conversation counts: with one or two conversations a step has one or two rows and no weight read
+    // in common with a third, so the line from them to the 8 rows of four conversations is far steeper than what a
+    // draft row adds to a step of four (measured: 1.1 to 2.4 ms a row from the line, 0.65 ms from 4 to 8 rows), and
+    // drafts that pay are cut. Here a moving mean is kept per (conversations, rows) and the cost of a row is the
+    // slope within the conversation counts, pooled over them (each count with its own level); the step's time is
+    // the level of its own count. False while no count was seen with two row counts or the slope does not rise.
+    static constexpr int kMaxConvs = 16;
+    double gms[kMaxConvs + 1][kMax + 1] = {};
+    bool   gknown[kMaxConvs + 1][kMax + 1] = {};
+    void   observe(int convs, int rows, double t) {
+        observe(rows, t);
+        if (convs < 1 || convs > kMaxConvs || rows < convs || rows > kMax || !(t > 0.0) || !std::isfinite(t)) {
+            return;
+        }
+        // a round held up by something else (a request that starts or ends) says little about its rows: capped
+        double & m          = gms[convs][rows];
+        m                   = gknown[convs][rows] ? 0.8 * m + 0.2 * std::min(t, 1.5 * m) : t;
+        gknown[convs][rows] = true;
+    }
+    // Rounds whose drafts were all cut measure one row count only, so a cost of a row that came out too high would
+    // stay: after kProbeEvery of them in a row the next round's drafts ride whatever the cost, and are measured.
+    static constexpr int kProbeEvery = 32;
+    int  cut_run = 0;
+    bool probe_due() const { return cut_run >= kProbeEvery; }
+    void fitted(int offered, int taken) {
+        if (offered > 0) {
+            cut_run = taken > 0 ? 0 : cut_run + 1;
+        }
+    }
+    bool line_convs(int convs, int rows, double & step_ms, double & row_ms) const {
+        double sxx = 0.0, sxy = 0.0, own_x = 0.0, own_y = 0.0;
+        bool   own = false;
+        for (int g = 1; g <= kMaxConvs; ++g) {
+            double n = 0.0, sx = 0.0, sy = 0.0;
+            for (int r = g; r <= kMax; ++r) {
+                if (gknown[g][r]) {
+                    n += 1.0;
+                    sx += r;
+                    sy += gms[g][r];
+                }
+            }
+            if (n < 1.0) {
+                continue;
+            }
+            const double mx = sx / n, my = sy / n;
+            for (int r = g; r <= kMax; ++r) {
+                if (gknown[g][r]) {
+                    sxx += ((double) r - mx) * ((double) r - mx);
+                    sxy += ((double) r - mx) * (gms[g][r] - my);
+                }
+            }
+            if (g == convs) {
+                own   = true;
+                own_x = mx;
+                own_y = my;
+            }
+        }
+        if (!(sxx > 0.0)) {
+            return false;
+        }
+        const double b = sxy / sxx;
+        if (!(b > 0.0) || !own) {
+            return false;
+        }
+        step_ms = own_y + b * ((double) rows - own_x);
+        row_ms  = b;
+        return step_ms > 0.0;
+    }
+};
+
+// One round's drafts for bd_fit: p[i] is the confidence that drafts 0..i are all kept (spec_decoder::plan_keep_p,
+// non-increasing), n their count, n_free the first of them that are wanted whatever their confidence.
+struct bd_fit_in {
+    const float * p      = nullptr;
+    int           n      = 0;
+    int           n_free = 0;
+};
+
+// The drafts of several rounds that go into one batched step of at most `cap` rows, `base_rows` of which are there
+// whatever the drafts (a row a conversation: its pending token). take[i] becomes the number of round i's drafts
+// that ride, always its first ones. They are taken by expected value: the draft most likely to be kept next (a
+// tie: the round that has fewer so far), while a row is left and the draft pays for its row. It pays when the
+// step's tokens a millisecond rise with it: a step of the rows so far takes step_ms and writes E tokens (a token a
+// conversation, and each draft taken counts its confidence), one more row adds row_ms, so a draft of confidence p
+// pays when (E + p) / (step_ms + row_ms) > E / step_ms. step_ms <= 0 or row_ms <= 0 (not measured yet): every
+// draft pays. A round's first n_free drafts need no pay. Returns the expected tokens of the step.
+inline double bd_fit(const std::vector<bd_fit_in> & in, int cap, int base_rows, double step_ms, double row_ms,
+                     std::vector<int> & take) {
+    take.assign(in.size(), 0);
+    int    rows = base_rows;
+    double e    = (double) base_rows;
+    double t    = step_ms;
+    while (rows < cap) {
+        int   best = -1;
+        float bp   = -1.0f;
+        for (size_t i = 0; i < in.size(); ++i) {
+            const int k = take[i];
+            if (k >= in[i].n || in[i].p == nullptr) {
+                continue;
+            }
+            const float p = in[i].p[k];
+            if (p > bp || (p == bp && best >= 0 && k < take[(size_t) best])) {
+                best = (int) i;
+                bp   = p;
+            }
+        }
+        if (best < 0) {
+            break;
+        }
+        const bool   free_one = take[(size_t) best] < in[(size_t) best].n_free;
+        const double p        = (double) bp;
+        bool         pays     = true;
+        if (!free_one && step_ms > 0.0 && row_ms > 0.0) {
+            pays = p * t > e * row_ms;
+        }
+        if (!pays) {
+            // (the best draft left does not pay: none after it does, but a round's free drafts still come)
+            for (size_t i = 0; i < in.size() && rows < cap; ++i) {
+                while (in[i].p != nullptr && take[i] < in[i].n && take[i] < in[i].n_free && rows < cap) {
+                    e += (double) in[i].p[take[i]];
+                    ++take[i];
+                    ++rows;
+                }
+            }
+            break;
+        }
+        ++take[(size_t) best];
+        ++rows;
+        e += p;
+        t += row_ms > 0.0 ? row_ms : 0.0;
+    }
+    return e;
+}
 
 // --- checks ----------------------------------------------------------------------------------------------------------
 
