@@ -3827,6 +3827,7 @@ class RequestStat:
         self.max_tokens = None
         self.arrived = None                             # when its request came in (it may wait in line a while)
         self.holding = False                            # it has the engine now (False: queued for its turn, or a slice)
+        self.paused_s = 0.0                             # cumulative seconds spent yielded/preempted in the queue
         self.progress = None                            # its prompt read (read, total, reused, ms) - its own PP lines
         self.prefill_tok_s_mean = None                  # its prompt-read rate (tokens/s) - its own PP lines
         self.base = None                                # (time, generated) at the window's start: the rate counts from it
@@ -5715,12 +5716,15 @@ class Service:
             return last_print
         with self.status_lock:
             if stat is not None:
+                if not stat.holding:
+                    return now                          # yielded/preempted in queue: do not log stale tok/s lines
                 started = stat.started if stat.started is not None else now
                 prompt_tokens = stat.prompt_tokens
                 max_tokens = stat.max_tokens
                 phase = stat.phase
                 generated = stat.generated
                 first_token = stat.first_token
+                paused_s = stat.paused_s
             else:
                 s = self.status
                 r = self.latest_request if self.latest_request in self.current_requests else None
@@ -5730,6 +5734,7 @@ class Service:
                 phase = s.get("phase", "reading the prompt")
                 generated = r.generated if r is not None else s.get("generated", 0)
                 first_token = r.first_token if r is not None else None
+                paused_s = r.paused_s if r is not None else 0.0
         el = now - started
         if first_token is None:
             own = getattr(self.engine, "own_progress", None)
@@ -5737,7 +5742,7 @@ class Service:
             done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{prompt_tokens:,}"   # as read (#29)
             print(f"[maya] reading the prompt: {done} tokens, {el:.0f} s so far", flush=True)
         else:
-            rate = generated / max(RATE_MIN_SPAN_S, now - first_token)
+            rate = generated / max(RATE_MIN_SPAN_S, now - first_token - paused_s)
             print(f"[maya] {phase}: {generated} of max {max_tokens} tokens, {rate:.1f} tok/s, "
                   f"{el:.0f} s", flush=True)
         return now
@@ -6356,6 +6361,7 @@ class Service:
                     smp = self._resumed_sampling(sampling, produced)
                     continue
                 break
+            pause_t0 = time.time()
             with self.status_lock:
                 stat.clear()                            # queued again: not decoding, so no part of the live rate
                 self.current_requests.discard(stat)
@@ -6390,6 +6396,7 @@ class Service:
                 self.touch_telemetry()
                 hold[1] = True
                 stat.holding = True
+                stat.paused_s += max(0.0, time.time() - pause_t0)
                 stat.generated = len(produced)
                 self.latest_request = stat
                 if stat.first_token is not None:

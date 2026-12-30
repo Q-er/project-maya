@@ -484,6 +484,32 @@ class PriorityQueueAndPreemption(unittest.TestCase):
         self.assertLess(out["fast"][2], out["afk1"][2])
         self.assertGreaterEqual(self.engine.pauses, 1)
 
+    def test_progress_silent_while_paused_and_excludes_paused_time(self):
+        import contextlib, io
+        from serve.server import RequestStat
+
+        now = time.time()
+        stat = RequestStat()
+        stat.started = now - 15.0
+        stat.first_token = now - 14.0
+        stat.generated = 50
+        stat.max_tokens = 1000
+        stat.phase = "thinking"
+        stat.holding = False
+        stat.paused_s = 13.0
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.svc._progress(now - 5.0, every=1.0, stat=stat)
+        self.assertEqual(buf.getvalue(), "")                    # silent while yielded/preempted
+
+        stat.holding = True
+        with contextlib.redirect_stdout(buf):
+            self.svc._progress(now - 5.0, every=1.0, stat=stat)
+        line = buf.getvalue()
+        self.assertIn("thinking: 50 of max 1000 tokens", line)
+        self.assertIn("50.0 tok/s", line)                       # 50 / (14 - 13) = 50.0 tok/s, not 50 / 14 = 3.6
+
 
 if __name__ == "__main__":
     unittest.main()

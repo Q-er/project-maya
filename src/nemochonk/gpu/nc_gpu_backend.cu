@@ -47882,7 +47882,11 @@ class cuda_backend final : public backend {
         Workspace & w = d.ws;
         const int64_t pos0 = st.mtp_kv.n;
         const cudaStream_t st0 = mtp_stream0();
-        const bool use_mtpv = mtpv_base_ > 0 && want_logits && want_top && mtpv_init() == 1;
+        const int nv = (int) m_.hp.n_vocab;
+        // Also accelerate sampled nucleus drafting (draft_mtp_nucleus: want_top=false, want_full_logits=false)
+        // when no explicit MAYA_NC_MTP_DRAFT_VOCAB subset overrides the vocabulary size.
+        const bool mtpv_nuc = !want_top && !want_full_logits && (vocab_override <= 0 || vocab_override == nv);
+        const bool use_mtpv = mtpv_base_ > 0 && want_logits && (want_top || mtpv_nuc) && mtpv_init() == 1;
         if (use_mtpv) {
             cudaSetDevice(d.runtime);
             mtpv_flush(d.stream);  // synchronous: done before anything below reads the cache
@@ -47919,7 +47923,6 @@ class cuda_backend final : public backend {
         const uint8_t use_sel = (pos0 + 1 > (int64_t) topk_) ? 1u : 0u;
         const uint8_t mode_k  = (uint8_t) ((want_h_out ? 1u : 0u) | (want_logits ? 2u : 0u) |
                                            (want_top ? 4u : 0u) | (want_full_logits ? 8u : 0u));
-        const int nv = (int) m_.hp.n_vocab;
         const int parts = std::min(256, std::max(1, (nv + 255) / 256));
 
         auto emit_mtp_body = [&](cudaStream_t sst, bool use_d_pos0, bool use_flag_sync) {
@@ -47976,7 +47979,7 @@ class cuda_backend final : public backend {
                 NCCK(cudaMemcpyAsync(st.draft_h, last_h_src, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, sst));
             }
             if (want_logits && use_mtpv) {
-                mtpv_head(w, last_h_src, sst, want_full_logits);
+                mtpv_head(w, last_h_src, sst, want_full_logits || mtpv_nuc);
             } else if (want_logits) {
 #if defined(MAYA_USE_HIP)
                 if (want_top && !want_full_logits && bf16_gemv_mode_ > 0 && !w.integrated &&
@@ -48238,16 +48241,18 @@ class cuda_backend final : public backend {
             if (want_h_out) {
                 NCCK(cudaMemcpyAsync(st.draft_h, last_h_src, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, st0));
             }
-            if (want_logits && use_mtpv && best_out && p_top_out) {
-                mtpv_head(w, last_h_src, st0, want_full_logits);
-                int32_t bid = -1;
-                float   pt  = 0.0f;
-                NCCK(cudaMemcpyAsync(&bid, w.id_scalar, sizeof(int32_t), cudaMemcpyDeviceToHost, st0));
-                NCCK(cudaMemcpyAsync(&pt, w.ptop_scalar, sizeof(float), cudaMemcpyDeviceToHost, st0));
-                NCCK(cudaStreamSynchronize(st0));
-                if (bid == 0x7fffffff || pt < 0.0f) { bid = -1; pt = 0.0f; }
-                *best_out  = bid;
-                *p_top_out = pt;
+            if (want_logits && use_mtpv && (mtpv_nuc || (best_out && p_top_out))) {
+                mtpv_head(w, last_h_src, st0, want_full_logits || mtpv_nuc);
+                if (want_top && best_out && p_top_out) {
+                    int32_t bid = -1;
+                    float   pt  = 0.0f;
+                    NCCK(cudaMemcpyAsync(&bid, w.id_scalar, sizeof(int32_t), cudaMemcpyDeviceToHost, st0));
+                    NCCK(cudaMemcpyAsync(&pt, w.ptop_scalar, sizeof(float), cudaMemcpyDeviceToHost, st0));
+                    NCCK(cudaStreamSynchronize(st0));
+                    if (bid == 0x7fffffff || pt < 0.0f) { bid = -1; pt = 0.0f; }
+                    *best_out  = bid;
+                    *p_top_out = pt;
+                }
             } else if (want_logits) {
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
                 static const int mtp_dv_env2 = []() {
